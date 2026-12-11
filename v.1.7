@@ -1,0 +1,1535 @@
+-- VERSI 1.7 BOS RAHASIA DAN LANJUT RAID | SATU FILE UNTUK EXECUTOR.
+-- Ganti seluruh kode tab Madium dengan isi file ini. Panel harus bertuliskan RAID PARTY v1.7.
+-- Owner otomatis membuat room Raid; ketiga alt otomatis join room milik owner.
+-- Target default Twin Devils (rb_twin), Abyss (3), sesuai capture native room #3471.
+-- Owner start saat 4/4, menjaga Auto Raid ON setelah start, dan memakai native Try Again saat kalah.
+-- Owner dan semua member otomatis vote kartu pet paling kiri berdasarkan posisi UI, sekali per ronde.
+-- Cache party lama dicek ke server ketika native Party kosong dan InRaid=false.
+-- Pilih Selalu Lawan Dia ketika popup bos rahasia muncul; lanjut Raid setelah keempat akun siap.
+-- Keempat client Madium menggunakan Workspace yang sama untuk heartbeat status lokal.
+-- Isi OwnerParty sama pada akun owner dan alt. Tidak perlu menjalankan file Lua lain.
+
+-- Pakai konfigurasi SAMA pada empat akun. Isi USERNAME owner, bukan display name.
+local Config = {
+    OwnerParty = "annawebersantiag2516", -- owner yang terkonfirmasi pada log Madium
+    -- Opsional: isi ketiga username alt supaya roster bisa diperiksa dengan ketat.
+    Members = {}, -- contoh: { "AltSatu", "AltDua", "AltTiga" }
+    RaidBoss = "rb_twin", -- Twin Devils, terkonfirmasi dari create room #3471
+    RaidDifficulty = 3, -- Abyss, terkonfirmasi dari UI dan log create
+    PartySize = 4,
+    AutoStart = true, -- owner langsung start ketika roster native sudah 4/4
+    KeepAutoRaidOn = true, -- setelah start, pulihkan Setting raidAuto bila terdeteksi OFF
+    RetryOnDefeat = true, -- Try Again native pada offer kalah Raid, dikendalikan owner
+    AutoVoteLeftmost = true, -- owner dan semua member vote kartu pet paling kiri yang terlihat
+    AutoSecretAlwaysFight = true, -- pilih opsi positif Selalu Lawan Dia pada popup bos rahasia
+    PauseRaidForSecretBoss = true, -- semua akun lanjut Raid setelah keempat akun selesai bos rahasia
+    SecretResumeStableSeconds = 1,
+    VoteStableSeconds = 0.25, -- tunggu posisi kartu stabil setelah panel selesai tersusun
+    AutoRaidRetrySeconds = 2,
+    PollSeconds = 0.5,
+    EmptyPartyGraceSeconds = 2, -- native kosong stabil, lalu cek server sebelum membuang cache party lama
+    StableSeconds = 0,
+    ActionCooldown = 0,
+    FailureCooldown = 10,
+    RequestTimeout = 15,
+}
+if type(getgenv) == "function" then getgenv().AnimeRaidPartyConfig = Config end
+
+local PartyCore = (function()
+-- Pure party coordinator; no Roblox services, HTTP, UI clicks, or remote calls.
+-- The live adapter normalizes the captured Raid list schema before passing it here.
+local Core = { Version = "0.1" }
+local function username(value)
+    assert(type(value) == "string", "Username harus berupa teks")
+    value = value:match("^%s*(.-)%s*$")
+    assert(value ~= "" and value:match("^[%w_]+$"), "Isi username akun Roblox, bukan display name")
+    return value, string.lower(value)
+end
+local function positiveInteger(value)
+    return type(value) == "number" and value > 0 and value < math.huge and value % 1 == 0
+end
+local function duration(value, fallback)
+    if value == nil then return fallback end
+    assert(type(value) == "number" and value == value and value >= 0 and value < math.huge,
+        "Durasi harus angka finite >= 0")
+    return value
+end
+local function partyInfo(party, summaryAllowed)
+    if type(party) ~= "table" or not positiveInteger(party.leader) or not positiveInteger(party.id)
+        or type(party.state) ~= "string" then return nil, "Format party belum dikenali" end
+    local result = { raw = party, id = party.id, leader = party.leader, state = party.state,
+        boss = party.boss, diff = party.diff, leaderName = party.leaderName, ids = {}, names = {}, size = 0 }
+    if type(party.members) == "table" then
+        for _, member in pairs(party.members) do
+            if type(member) ~= "table" or not positiveInteger(member.id) or result.ids[member.id] then
+                return nil, "Roster party tidak valid atau berisi ID ganda"
+            end
+            result.ids[member.id] = true
+            if type(member.name) == "string" then result.names[string.lower(member.name)] = true end
+            result.size = result.size + 1
+        end
+        if not result.ids[result.leader] then return nil, "Owner belum ada dalam roster party" end
+    elseif summaryAllowed and type(party.memberCount) == "number" and party.memberCount % 1 == 0 then
+        result.size = party.memberCount
+    else return nil, "Roster party belum tersedia" end
+    if result.size < 1 or result.size > 4 then return nil, "Ukuran party harus 1 sampai 4 akun" end
+    return result
+end
+function Core.new(config, selfName, selfId)
+    assert(type(config) == "table", "Config wajib diisi")
+    local ownerName, ownerKey = username(config.OwnerParty)
+    local _, selfKey = username(selfName)
+    assert(positiveInteger(selfId), "UserId akun tidak valid")
+    assert(config.PartySize == nil or config.PartySize == 4, "Tahap ini memakai party empat akun")
+    assert(type(config.RaidBoss) == "string" and config.RaidBoss ~= "", "RaidBoss wajib diisi")
+    assert(positiveInteger(config.RaidDifficulty), "RaidDifficulty harus bilangan bulat positif")
+    assert(config.AutoStart == nil or type(config.AutoStart) == "boolean", "AutoStart harus boolean")
+    assert(config.KeepAutoRaidOn == nil or type(config.KeepAutoRaidOn) == "boolean", "KeepAutoRaidOn harus boolean")
+    assert(config.RetryOnDefeat == nil or type(config.RetryOnDefeat) == "boolean", "RetryOnDefeat harus boolean")
+    assert(config.AutoVoteLeftmost == nil or type(config.AutoVoteLeftmost) == "boolean", "AutoVoteLeftmost harus boolean")
+    assert(config.AutoSecretAlwaysFight == nil or type(config.AutoSecretAlwaysFight) == "boolean", "AutoSecretAlwaysFight harus boolean")
+    assert(config.PauseRaidForSecretBoss == nil or type(config.PauseRaidForSecretBoss) == "boolean", "PauseRaidForSecretBoss harus boolean")
+    if config.SecretResumeStableSeconds ~= nil then duration(config.SecretResumeStableSeconds, 1) end
+    if config.VoteStableSeconds ~= nil then duration(config.VoteStableSeconds, 0.25) end
+    if config.EmptyPartyGraceSeconds ~= nil then
+        assert(duration(config.EmptyPartyGraceSeconds, 2) >= 1, "EmptyPartyGraceSeconds minimal 1")
+    end
+    if config.PollSeconds ~= nil then assert(duration(config.PollSeconds, 0.5) >= 0.1, "PollSeconds minimal 0.1") end
+    if config.AutoRaidRetrySeconds ~= nil then
+        assert(duration(config.AutoRaidRetrySeconds, 2) >= 1, "AutoRaidRetrySeconds minimal 1")
+    end
+    local expected = { [ownerKey] = true }
+    local members = config.Members or {}
+    assert(type(members) == "table", "Members harus berupa array username")
+    local count = 0
+    for index, name in pairs(members) do
+        assert(type(index) == "number" and index % 1 == 0 and index >= 1 and index <= 3,
+            "Members harus array berisi tiga akun alt atau dikosongkan")
+        local _, key = username(name)
+        assert(not expected[key], "Username owner/member tidak boleh ganda")
+        expected[key] = true
+        count = count + 1
+    end
+    assert(count == 0 or count == 3, "Isi tepat tiga Members atau kosongkan seluruhnya")
+    local self = { role = selfKey == ownerKey and "owner" or "member", selfId = selfId,
+        ownerName = ownerName, ownerKey = ownerKey, expected = count == 3 and expected or nil,
+        participant = count == 0 or expected[selfKey] == true,
+        cfg = { boss = config.RaidBoss, diff = config.RaidDifficulty, autoStart = config.AutoStart == true,
+            stable = duration(config.StableSeconds, 2), cooldown = duration(config.ActionCooldown, 2),
+            failure = duration(config.FailureCooldown, 10), timeout = duration(config.RequestTimeout, 15) },
+        active = true, nextAt = 0, serial = 0, pending = nil, hint = nil, readySince = nil,
+        fingerprint = nil, state = "INITIALIZING", message = "Menyiapkan koordinasi party" }
+    local api = {}
+    local function status(code, message)
+        self.state, self.message = code, message
+        return nil
+    end
+    local function command(kind, now, extra)
+        self.serial = self.serial + 1
+        local result = { id = self.serial, kind = kind, ownerName = self.ownerName }
+        for key, value in pairs(extra or {}) do result[key] = value end
+        self.pending = { command = result, at = now }
+        status("REQUEST_PENDING", "Menunggu hasil " .. kind)
+        return result
+    end
+    function api.Status()
+        return { role = self.role, state = self.state, message = self.message,
+            active = self.active, pending = self.pending and self.pending.command.kind or nil }
+    end
+    function api.Stop()
+        self.active, self.pending = false, nil
+        return status("STOPPED", "Koordinasi dihentikan")
+    end
+    function api.Complete(id, response, now, transportError)
+        if not self.active or not self.pending or self.pending.command.id ~= id then return false end
+        if transportError or type(response) ~= "table" or type(response.ok) ~= "boolean" then
+            self.pending.uncertain = true
+            status("WAIT_CONFIRMATION", "Hasil request belum pasti; periksa state party sebelum mengirim ulang")
+            return false
+        end
+        if response.ok then
+            self.pending.acknowledged = true
+            if type(response.party) == "table" then self.hint = response.party end
+            status("WAIT_SYNC", "Request diterima; menunggu sinkronisasi party")
+        else
+            self.pending = nil
+            self.nextAt = now + self.cfg.failure
+            status("SERVER_REJECTED", tostring(response.msg or "Request ditolak server"))
+        end
+        return true
+    end
+    function api.Step(snapshot, now)
+        assert(type(snapshot) == "table" and type(now) == "number" and now == now and math.abs(now) < math.huge,
+            "Snapshot dan waktu monotonic wajib valid")
+        if not self.active then return status("STOPPED", "Koordinasi dihentikan") end
+        if not self.participant then return status("NOT_CONFIGURED", "Akun ini tidak termasuk daftar empat akun") end
+        if snapshot.partyGone == true then self.hint, self.readySince, self.fingerprint = nil, nil, nil end
+        if snapshot.partyAbsentConfirmed == true and self.pending and self.pending.acknowledged
+            and not self.pending.uncertain then
+            self.pending, self.hint, self.readySince, self.fingerprint = nil, nil, nil, nil
+        end
+        local owner = snapshot.owner
+        local ownerId
+        if self.role == "owner" then ownerId = self.selfId
+        elseif type(owner) == "table" and type(owner.name) == "string"
+            and string.lower(owner.name) == self.ownerKey and positiveInteger(owner.id) then ownerId = owner.id
+        else return status("WAIT_OWNER", "Menunggu owner yang dikonfigurasi di server yang sama") end
+
+        local observed
+        if snapshot.party ~= nil then
+            local why
+            observed, why = partyInfo(snapshot.party, false)
+            if not observed then return status("PARTY_SCHEMA_UNKNOWN", why) end
+            if not observed.ids[self.selfId] then return status("WAIT_SYNC", "Roster belum mengonfirmasi akun ini") end
+            self.hint = snapshot.party
+            if observed.leader ~= ownerId then
+                return status("OTHER_PARTY", "Akun sedang berada di party owner lain; tidak ada aksi otomatis")
+            end
+        end
+        if self.pending then
+            local kind = self.pending.command.kind
+            local confirmed = observed and ((kind == "create" and observed.leader == self.selfId)
+                or (kind == "join" and observed.leader == ownerId)
+                or (kind == "start" and observed.id == self.pending.command.partyId
+                    and (observed.state == "vote" or observed.state == "fight")))
+            if confirmed then self.pending = nil; self.nextAt = now + self.cfg.cooldown
+            else
+                if now - self.pending.at >= self.cfg.timeout or self.pending.uncertain then
+                    return status("WAIT_CONFIRMATION", "Belum ada konfirmasi; request tidak dikirim berulang")
+                end
+                return status("REQUEST_PENDING", "Menunggu hasil " .. kind)
+            end
+        end
+        if observed and observed.state == "vote" and observed.boss == self.cfg.boss and observed.diff == self.cfg.diff then
+            self.readySince, self.fingerprint = nil, nil
+            return status("VOTING", "Vote pet berlangsung; menunggu fase fight")
+        end
+        if snapshot.inRaid == true or observed and observed.state == "fight" then
+            self.readySince, self.fingerprint = nil, nil
+            return status("IN_RAID", "Raid sedang berjalan")
+        end
+        if observed then
+            if observed.boss ~= self.cfg.boss or observed.diff ~= self.cfg.diff then
+                self.readySince, self.fingerprint = nil, nil
+                return status("RAID_MISMATCH", "Boss/difficulty party berbeda dari config")
+            end
+            if self.role ~= "owner" then
+                return status("MEMBER_JOINED", "Sudah bergabung; akun member menunggu owner")
+            end
+            if observed.state ~= "lobby" then
+                return status("WAIT_LOBBY", "Menunggu state lobby atau transisi Raid berikutnya")
+            end
+            if observed.size ~= 4 then
+                self.readySince, self.fingerprint = nil, nil
+                return status("WAIT_MEMBERS", "Menunggu empat akun: " .. observed.size .. "/4")
+            end
+            if self.expected then
+                for name in pairs(self.expected) do
+                    if not observed.names[name] then
+                        self.readySince, self.fingerprint = nil, nil
+                        return status("WRONG_ROSTER", "Roster belum sesuai owner dan tiga member config")
+                    end
+                end
+            end
+            local ids = {}
+            for id in pairs(observed.ids) do ids[#ids + 1] = id end
+            table.sort(ids)
+            local fingerprint = tostring(observed.id) .. ":" .. table.concat(ids, ",")
+            if self.fingerprint ~= fingerprint then self.fingerprint, self.readySince = fingerprint, now end
+            if not self.cfg.autoStart then return status("PARTY_READY", "Empat akun terkumpul; AutoStart masih false") end
+            if now - self.readySince < self.cfg.stable or now < self.nextAt then
+                return status("WAIT_STABLE", "Menunggu roster empat akun stabil")
+            end
+            return command("start", now, { partyId = observed.id })
+        end
+        self.readySince, self.fingerprint = nil, nil
+        if self.hint then return status("WAIT_SYNC", "Party sudah diakui; menunggu state native agar tidak membuat/join ganda") end
+        if now < self.nextAt then return status("COOLDOWN", "Menunggu jeda request") end
+        if self.role == "owner" then
+            return command("create", now, { boss = self.cfg.boss, difficulty = self.cfg.diff })
+        end
+        if type(snapshot.directory) ~= "table" then
+            return status("WAIT_DIRECTORY", "Membaca daftar party Raid milik owner")
+        end
+        local candidate
+        for _, party in pairs(snapshot.directory) do
+            local entry = partyInfo(party, true)
+            if entry and entry.leader == ownerId and entry.boss == self.cfg.boss and entry.diff == self.cfg.diff
+                and (entry.leaderName == nil or type(entry.leaderName) == "string"
+                    and string.lower(entry.leaderName) == self.ownerKey) then
+                if candidate then return status("AMBIGUOUS_OWNER", "Ada lebih dari satu entri party owner; tunggu sinkronisasi") end
+                candidate = entry
+            end
+        end
+        if not candidate then return status("WAIT_OWNER_PARTY", "Menunggu party milik owner muncul") end
+        if candidate.state ~= "lobby" and candidate.state ~= "listed" then
+            return status("WAIT_LOBBY", "Party owner belum tersedia untuk join")
+        end
+        if candidate.size >= 4 then return status("PARTY_FULL", "Party owner sudah penuh") end
+        return command("join", now, { partyId = candidate.id, ownerId = ownerId })
+    end
+    return api
+end
+return Core
+end)()
+
+local PartyCare = (function()
+-- Owner-only watchdog and native free Try Again. No token/Robux revive actions.
+local Care = {}
+function Care.new(probe, config, player, cache)
+    local api, autoState, retryState, lastAutoLog = {}, "WAIT_START", "IDLE", ""
+    local autoBusy, retryBusy = false, false
+    local nextAuto = cache.nextAutoRepair or 0
+    if cache.retryOffer then
+        retryState = cache.retryOffer.accepted and "ACCEPTED" or cache.retryOffer.answered and "CHECK_RESULT" or "DEFEAT_OFFER"
+    end
+    local expected
+    if #(config.Members or {}) == 3 then
+        expected = { [string.lower(config.OwnerParty:match("^%s*(.-)%s*$"))] = true }
+        for _, name in ipairs(config.Members) do expected[string.lower(name:match("^%s*(.-)%s*$"))] = true end
+    end
+    local function ownParty(party)
+        return probe.Role == "owner" and type(party) == "table" and party.leader == player.UserId
+            and type(party.id) == "number" and party.boss == config.RaidBoss and party.diff == config.RaidDifficulty
+    end
+    local function fullParty(party)
+        if not ownParty(party) or type(party.members) ~= "table" then return false end
+        local ids, names, count = {}, {}, 0
+        for _, member in pairs(party.members) do
+            if type(member) ~= "table" or type(member.id) ~= "number" or ids[member.id] then return false end
+            ids[member.id], count = true, count + 1
+            if type(member.name) == "string" then names[string.lower(member.name)] = true end
+        end
+        if count ~= 4 or not ids[player.UserId] then return false end
+        for name in pairs(expected or {}) do if not names[name] then return false end end
+        return true
+    end
+    local function autoStatus(state, message)
+        autoState = state
+        local signature = state .. ":" .. message
+        if signature ~= lastAutoLog then
+            lastAutoLog = signature
+            probe.Record("auto_raid_status", { state = state, message = message })
+            probe.Save()
+        end
+    end
+    function api.MarkStarted(partyId) cache.startedPartyId = partyId end
+    function api.Status() return { autoRaid = autoState, retry = retryState } end
+    function api.BlockingRetry() return config.RetryOnDefeat and cache.retryOffer ~= nil end
+    function api.Tick(sample, now)
+        now = now or os.clock()
+        if not sample or not sample.ready or not sample.at or now - sample.at > 4 then return end
+        if cache.retryOffer and type(sample.party) == "table" and sample.party.id ~= cache.retryOffer.partyId then
+            cache.retryOffer = nil; retryState = "PARTY_CHANGED"
+        end
+        local party = sample.party or cache.party
+        if not ownParty(party) then return end
+        if sample.inRaid or party.state == "fight" then
+            cache.startedPartyId = party.id
+        end
+        if config.KeepAutoRaidOn and cache.startedPartyId == party.id then
+            local nativeAuto
+            if type(sample.party) == "table" then nativeAuto = sample.party.auto end
+            if sample.profileRaidAuto == false or nativeAuto == false then
+                autoStatus("OFF", "Auto Raid terdeteksi OFF; menyalakan kembali")
+                if not autoBusy and now >= nextAuto then
+                    autoBusy, nextAuto = true, now + (config.AutoRaidRetrySeconds or 2)
+                    cache.nextAutoRepair = nextAuto
+                    task.spawn(function()
+                        local ok, message = pcall(probe.SetRaidAutoOn)
+                        if probe.Stats().active then
+                            autoStatus(ok and "WAIT_CONFIRMATION" or "ERROR", ok and "Setting ON dikirim; menunggu state native" or tostring(message))
+                        end
+                        autoBusy = false
+                    end)
+                end
+            elseif nativeAuto == true or sample.profileRaidAuto == true then autoStatus("ON", "Auto Raid ON terkonfirmasi")
+            else autoStatus("UNKNOWN", "Status Auto Raid belum terbaca") end
+        end
+        local offer = cache.retryOffer
+        if not offer or not config.RetryOnDefeat then return end
+        if now >= offer.expires then
+            if not offer.answered or offer.accepted or offer.rejected then cache.retryOffer = nil; retryState = "EXPIRED" end
+            return -- uncertain retry remains blocked until a native done/close event
+        end
+        if offer.answered then return end
+        if offer.leader ~= nil and offer.leader ~= player.UserId then retryState = "OTHER_OWNER"; return end
+        if type(offer.tries) == "number" and offer.tries <= 0 then retryState = "NO_TRIES"; return end
+        if not fullParty(sample.party) then retryState = "WAIT_FOUR"; return end
+        if retryBusy then return end
+        offer.answered, offer.sentAt, retryBusy, retryState = true, now, true, "TRY_AGAIN_PENDING"
+        probe.Record("try_again_status", { state = retryState, partyId = party.id, source = "native Raid rvoffer" })
+        probe.Save()
+        task.spawn(function()
+            local ok, response = pcall(probe.TryAgain)
+            if probe.Stats().active then
+                retryState = ok and type(response) == "table" and response.ok == true and "ACCEPTED" or "CHECK_RESULT"
+                offer.accepted = retryState == "ACCEPTED"
+                offer.rejected = ok and type(response) == "table" and response.ok == false
+                if offer.rejected then retryState = "SERVER_REJECTED" end
+                probe.Record("try_again_status", { state = retryState, response = response })
+                probe.Save()
+            end
+            retryBusy = false
+        end)
+    end
+    function api.OnBattle(name, payload)
+        if probe.Role ~= "owner" or type(payload) ~= "table" then return end
+        if name ~= "rvoffer" then return end
+        if payload.op == "done" or payload.op == "close" then
+            cache.retryOffer = nil
+            retryState = "CLOSED"
+        elseif payload.op == "offer" and payload.raid and config.RetryOnDefeat and not cache.retryOffer then
+            local sample = probe.Snapshot()
+            local party = sample.party or cache.party
+            if not ownParty(party) or payload.leader ~= nil and payload.leader ~= player.UserId then return end
+            local duration = tonumber(payload.t) or 8
+            if duration ~= duration or duration <= 0 or duration == math.huge then return end
+            local now = os.clock()
+            cache.retryOffer = { at = now, expires = now + math.min(duration, 60), leader = payload.leader,
+                tries = payload.tries, partyId = party.id }
+            retryState = "DEFEAT_OFFER"
+            probe.Record("try_again_status", { state = retryState, partyId = party.id, tries = payload.tries })
+            api.Tick(sample, now)
+        end
+    end
+    return api
+end
+return Care
+end)()
+
+local PartyPetVote = (function()
+-- Read native card positions and send the captured vote protocol. Never uses screen coordinates to click.
+local PetVote = {}
+local function positiveInteger(value)
+    return type(value) == "number" and value > 0 and value < math.huge and value % 1 == 0
+end
+local function text(value)
+    return tostring(value or ""):gsub("<[^>]*>", ""):gsub("&apos;", "'"):gsub("%s+", " "):lower():match("^%s*(.-)%s*$")
+end
+local function containsName(caption, name)
+    local first, last = caption:find(name, 1, true)
+    if not first then return false end
+    return (first == 1 or not caption:sub(first - 1, first - 1):match("[%w_]"))
+        and (last == #caption or not caption:sub(last + 1, last + 1):match("[%w_]"))
+end
+local function visible(object, root)
+    local node, count = object, 0
+    local position, size = object.AbsolutePosition, object.AbsoluteSize
+    if not position or not size or type(position.X) ~= "number" or type(position.Y) ~= "number"
+        or type(size.X) ~= "number" or type(size.Y) ~= "number" or size.X <= 0 or size.Y <= 0 then return false end
+    while node and node ~= root and count < 32 do
+        if node:IsA("ScreenGui") and not node.Enabled then return false end
+        if node:IsA("GuiObject") then
+            if not node.Visible then return false end
+            if node.ClipsDescendants then
+                local p, s = node.AbsolutePosition, node.AbsoluteSize
+                if position.X + size.X <= p.X or position.X >= p.X + s.X
+                    or position.Y + size.Y <= p.Y or position.Y >= p.Y + s.Y then return false end
+            end
+        end
+        node, count = node.Parent, count + 1
+    end
+    return node == root
+end
+local function caption(button)
+    if button:IsA("TextButton") and text(button.Text) ~= "" then return text(button.Text) end
+    for _, child in ipairs(button:GetDescendants()) do
+        if child:IsA("TextLabel") and child.Visible and text(child.Text) ~= "" then return text(child.Text) end
+    end
+    return ""
+end
+local function candidateForButton(button, root, candidates)
+    local node, count = button.Parent, 0
+    while node and node ~= root and count < 12 do
+        local found, matches = nil, {}
+        for _, child in ipairs(node:GetDescendants()) do
+            if (child:IsA("TextLabel") or child:IsA("TextButton")) and child.Visible then
+                local label = text(child.Text)
+                if label:match("%f[%w]pet%f[%W]") or label:match("%f[%w]hewan%f[%W]") then
+                    for _, candidate in ipairs(candidates) do
+                        if containsName(label, text(candidate.name)) then matches[candidate.owner] = candidate end
+                    end
+                end
+            end
+        end
+        local n = 0
+        for _, candidate in pairs(matches) do n, found = n + 1, candidate end
+        if n == 1 then return found end
+        if n > 1 then return nil end -- reached the shared panel rather than a single pet card
+        node, count = node.Parent, count + 1
+    end
+end
+function PetVote.PickLeftmost(player, candidates)
+    local root = player:FindFirstChildOfClass("PlayerGui")
+    if not root then return nil, "PlayerGui belum tersedia" end
+    local choices, owners = {}, {}
+    for _, button in ipairs(root:GetDescendants()) do
+        if (button:IsA("TextButton") or button:IsA("ImageButton")) and visible(button, root) then
+            local label = caption(button)
+            if label == "vote" or label == "voted" or label == "your vote" or label == "pilih" then
+                local candidate = candidateForButton(button, root, candidates)
+                if candidate then
+                    if owners[candidate.owner] then return nil, "Lebih dari satu kartu vote terlihat untuk pet yang sama" end
+                    owners[candidate.owner] = true
+                    choices[#choices + 1] = { candidate = candidate, button = button,
+                        x = button.AbsolutePosition.X, y = button.AbsolutePosition.Y }
+                end
+            end
+        end
+    end
+    if #choices ~= #candidates then return nil, "Menunggu seluruh kartu pet dan tombol Vote terlihat" end
+    table.sort(choices, function(a, b) return a.x == b.x and a.y < b.y or a.x < b.x end)
+    if #choices > 1 and math.abs(choices[1].x - choices[2].x) < 1 then
+        return nil, "Posisi kartu belum tersusun dari kiri ke kanan"
+    end
+    return choices[1]
+end
+
+function PetVote.new(probe, config, player, cache)
+    local api, state, message, selection = {}, "IDLE", "Menunggu vote pet", nil
+    local function status(code, detail)
+        if code ~= state or detail ~= message then
+            state, message = code, detail
+            probe.Record("pet_vote_status", { state = state, message = message, role = probe.Role })
+            probe.Save()
+        end
+    end
+    function api.Status() return { state = state, message = message } end
+    function api.Tick(sample, now)
+        now = now or os.clock()
+        if not probe.Stats().active then return end
+        if not config.AutoVoteLeftmost then status("OFF", "Auto vote pet kiri dimatikan"); return end
+        if not sample or not sample.ready or not sample.at or now - sample.at > 4 then return end
+        local party = sample.party
+        if type(party) ~= "table" or party.state ~= "vote" then
+            selection = nil
+            if state ~= "IDLE" then status("IDLE", "Menunggu vote pet berikutnya") end
+            return
+        end
+        if party.boss ~= config.RaidBoss or party.diff ~= config.RaidDifficulty then
+            status("WRONG_TARGET", "Vote ditunda: boss/difficulty berbeda"); return
+        end
+        local ownerName = text(config.OwnerParty)
+        local ownerPresent = false
+        for _, account in ipairs(game:GetService("Players"):GetPlayers()) do
+            if text(account.Name) == ownerName and account.UserId == party.leader then ownerPresent = true end
+        end
+        if not ownerPresent then status("WAIT_OWNER", "Owner config belum terkonfirmasi di server yang sama"); return end
+        local allowed = #(config.Members or {}) == 0 or text(player.Name) == ownerName
+        for _, name in ipairs(config.Members or {}) do if text(name) == text(player.Name) then allowed = true end end
+        local roster = {}
+        for _, member in pairs(type(party.members) == "table" and party.members or {}) do
+            if type(member) ~= "table" or not positiveInteger(member.id) or roster[member.id] then
+                status("SCHEMA_ERROR", "Roster vote tidak valid"); return
+            end
+            roster[member.id] = true
+        end
+        if not allowed or not roster[player.UserId] then status("NOT_MEMBER", "Akun bukan member party yang dikonfigurasi"); return end
+        local candidates, seen = {}, {}
+        for _, candidate in pairs(type(party.cands) == "table" and party.cands or {}) do
+            if type(candidate) ~= "table" or not positiveInteger(candidate.owner) or not roster[candidate.owner]
+                or type(candidate.name) ~= "string" or candidate.name == "" or seen[candidate.owner] then
+                status("SCHEMA_ERROR", "Kandidat pet belum dikenali"); return
+            end
+            seen[candidate.owner] = true
+            candidates[#candidates + 1] = candidate
+        end
+        if #candidates < 1 or #candidates > 4 then status("WAIT_CANDIDATES", "Menunggu kandidat pet native"); return end
+        if type(party.voteT0) ~= "number" or party.voteT0 ~= party.voteT0 or math.abs(party.voteT0) == math.huge then
+            status("WAIT_ROUND", "Menunggu penanda ronde vote native"); return
+        end
+        local round = tostring(party.id) .. ":" .. tostring(party.voteT0)
+        local previous = cache.petVoteAttempt
+        if previous and previous.round == round then
+            status(previous.state, previous.message); return
+        end
+        if type(party.voteLeft) == "number" and party.voteLeft <= 0 then status("EXPIRED", "Waktu vote sudah habis"); return end
+        local ok, choice, why = pcall(PetVote.PickLeftmost, player, candidates)
+        if not ok then status("UI_ERROR", tostring(choice)); return end
+        if not choice then status("WAIT_UI", why); selection = nil; return end
+        local votes = type(party.votes) == "table" and party.votes or {}
+        local existing = votes[player.UserId] or votes[tostring(player.UserId)]
+        local candidate = choice.candidate
+        if existing == candidate.owner then
+            cache.petVoteAttempt = { round = round, state = "VOTED", message = "Vote kiri sudah terkonfirmasi: " .. candidate.name }
+            status("VOTED", cache.petVoteAttempt.message); return
+        end
+        if choice.button.Active == false then status("WAIT_BUTTON", "Tombol pet paling kiri belum aktif"); return end
+        if not selection or selection.round ~= round or selection.owner ~= candidate.owner
+            or math.abs(selection.x - choice.x) >= 1 then
+            selection = { round = round, owner = candidate.owner, x = choice.x, at = now }
+            status("WAIT_LAYOUT", "Menunggu posisi pet kiri stabil: " .. candidate.name); return
+        end
+        if now - selection.at < (config.VoteStableSeconds or 0.25) then return end
+        local pathOk, buttonPath = pcall(function() return choice.button:GetFullName() end)
+        local attempt = { round = round, owner = candidate.owner, state = "VOTE_PENDING",
+            message = "Mengirim vote pet kiri: " .. candidate.name }
+        cache.petVoteAttempt = attempt -- written BEFORE network I/O; survives a rerun or lost response
+        probe.Record("pet_vote_target", { partyId = party.id, round = round, owner = candidate.owner,
+            account = candidate.name, pet = candidate.key, x = choice.x, y = choice.y,
+            button = pathOk and buttonPath or "<button unavailable>", selection = "leftmost visible native pet card" })
+        status(attempt.state, attempt.message)
+        task.spawn(function()
+            local sent, response = pcall(probe.Request, "vote", candidate.owner, nil)
+            if sent and type(response) == "table" and response.ok == true then
+                attempt.state, attempt.message = "VOTED", "Server menerima vote pet kiri: " .. candidate.name
+            elseif sent and type(response) == "table" and response.ok == false then
+                attempt.state, attempt.message = "VOTE_REJECTED", tostring(response.msg or "Vote ditolak server")
+            else attempt.state, attempt.message = "VOTE_UNCERTAIN", "Hasil vote belum pasti; tidak mengirim ulang pada ronde ini" end
+            if probe.Stats().active then
+                probe.Record("pet_vote_result", { round = round, owner = candidate.owner, ok = sent, response = response })
+                status(attempt.state, attempt.message)
+            end
+        end)
+    end
+    return api
+end
+return PetVote
+end)()
+
+local PartySecret = (function()
+-- Select only the positive native Secret Boss preference; all game-specific RPC stays in its callback.
+local Secret = {}
+local function caption(value)
+    return tostring(value or ""):gsub("<[^>]*>", ""):gsub("%s+", " "):lower():match("^%s*(.-)%s*$")
+end
+local function visible(node, root)
+    local n = 0
+    while node and node ~= root and n < 32 do
+        if node:IsA("ScreenGui") and not node.Enabled then return false end
+        if node:IsA("GuiObject") and not node.Visible then return false end
+        node, n = node.Parent, n + 1
+    end
+    return node == root
+end
+local function buttonCaption(button)
+    if button:IsA("TextButton") and caption(button.Text) ~= "" then return caption(button.Text) end
+    for _, child in ipairs(button:GetDescendants()) do
+        if child:IsA("TextLabel") and child.Visible and caption(child.Text) ~= "" then return caption(child.Text) end
+    end
+    return ""
+end
+local function positive(text)
+    return text:match("^selalu lawan dia%f[%W]") ~= nil or text == "selalu lawan dia"
+        or text:match("^always fight%f[%W]") ~= nil or text == "always fight"
+end
+local function secretPanel(button, root)
+    local node, n = button.Parent, 0
+    while node and node ~= root and n < 12 do
+        for _, child in ipairs(node:GetDescendants()) do
+            if child:IsA("TextLabel") and child.Visible and visible(child, root) then
+                local title = caption(child.Text)
+                if title:find("bos rahasia muncul", 1, true) or title:find("secret boss appeared", 1, true)
+                    or title:find("secret boss appears", 1, true) then return node end
+            end
+        end
+        node, n = node.Parent, n + 1
+    end
+end
+function Secret.Find(player)
+    local root = player:FindFirstChildOfClass("PlayerGui")
+    if not root then return nil end
+    local found
+    for _, button in ipairs(root:GetDescendants()) do
+        if (button:IsA("TextButton") or button:IsA("ImageButton")) and visible(button, root) then
+            local text = buttonCaption(button)
+            if positive(text) then
+                local panel = secretPanel(button, root)
+                if panel then
+                    if found then return nil, "Lebih dari satu opsi bos rahasia terlihat" end
+                    found = { button = button, panel = panel, caption = text }
+                end
+            end
+        end
+    end
+    return found
+end
+function Secret.new(probe, config, player, cache)
+    local api, state, message, shown, offerUntil = {}, "IDLE", "Menunggu bos rahasia", false, 0
+    local allowed = #(config.Members or {}) == 0 or caption(player.Name) == caption(config.OwnerParty)
+    for _, name in ipairs(config.Members or {}) do if caption(player.Name) == caption(name) then allowed = true end end
+    local function status(code, detail)
+        if state ~= code or message ~= detail then
+            state, message = code, detail
+            probe.Record("secret_choice_status", { state = state, message = message, account = player.Name })
+            probe.Save()
+        end
+    end
+    function api.Status() return { state = state, message = message } end
+    function api.IsBlocking(now) return allowed and (shown or (now or os.clock()) < offerUntil) end
+    function api.OnBattle(name, payload)
+        if name == "secret" and type(payload) == "table" then
+            if payload.op == "offer" then offerUntil = os.clock() + math.min(tonumber(payload.timeout) or 15, 60)
+            elseif payload.op == "ignore" or payload.op == "fight" then offerUntil = 0 end
+        elseif name == "secretend" then offerUntil = 0 end
+    end
+    function api.Tick(now)
+        now = now or os.clock()
+        if not probe.Stats().active then return end
+        if not allowed then return end
+        local ok, choice, why = pcall(Secret.Find, player)
+        if not ok then status("UI_ERROR", tostring(choice)); return end
+        shown = choice ~= nil or why ~= nil
+        if not choice then
+            if cache.secretChoice then cache.secretChoice.active = false end
+            if why then status("WAIT_UI", why) end
+            return
+        end
+        if not config.AutoSecretAlwaysFight then status("OFF", "Opsi otomatis bos rahasia dimatikan pada config"); return end
+        local current = cache.secretChoice
+        if current and current.active and current.panel == choice.panel and current.button == choice.button then
+            status(current.state, current.message); return
+        end
+        local alreadyOn = choice.caption:match("%f[%w]on%f[%W]") or choice.caption:match("%f[%w]aktif%f[%W]")
+        current = { active = true, panel = choice.panel, button = choice.button,
+            state = alreadyOn and "ALREADY_ON" or "SELECTING", message = alreadyOn and "Selalu Lawan Dia sudah ON" or "Memilih Selalu Lawan Dia (Otomatis)" }
+        cache.secretChoice = current -- deduplicate visible popup even when rerunning the executor file
+        status(current.state, current.message)
+        if alreadyOn then return end
+        if choice.button.Active == false then
+            cache.secretChoice = nil
+            status("WAIT_BUTTON", "Tombol Selalu Lawan Dia belum aktif"); return
+        end
+        task.spawn(function()
+            local fired, result = pcall(probe.ActivateSecretChoice, choice.button)
+            current.state = fired and "SELECTED" or "ACTION_ERROR"
+            current.message = fired and "Opsi Selalu Lawan Dia telah dijalankan lewat tombol native" or tostring(result)
+            if probe.Stats().active then
+                probe.Record("secret_choice_action", { ok = fired, caption = choice.caption, result = result })
+                status(current.state, current.message)
+            end
+        end)
+    end
+    return api
+end
+return Secret
+end)()
+
+local PartySync = (function()
+-- Local heartbeat shared by the four Madium clients in the same executor workspace.
+local Sync = {}
+function Sync.new(probe, config, player)
+    local api, lastWrite, lastBusy, lastError, readySince = {}, -math.huge, nil, "", nil
+    local prefix = "animep_team_" .. tostring(game.PlaceId) .. "_" .. tostring(game.JobId):gsub("[^%w_-]", "_") .. "_"
+    local function filename(id) return prefix .. tostring(id) .. ".json" end
+    function api.Publish(busy, now)
+        if not config.PauseRaidForSecretBoss or not probe.Stats().active then return end
+        if busy == lastBusy and now - lastWrite < 1 then return end
+        lastWrite, lastBusy = now, busy
+        local ok, why = pcall(probe.WriteTeamStatus, filename(player.UserId), { version = "1.7", jobId = game.JobId,
+            placeId = game.PlaceId, userId = player.UserId, account = player.Name, secretBusy = busy == true, at = os.time() })
+        if not ok and tostring(why) ~= lastError then
+            lastError = tostring(why); probe.Record("team_sync_error", { message = lastError }); probe.Save()
+        end
+    end
+    function api.Ready(members, now)
+        if not config.PauseRaidForSecretBoss then return true end
+        local count, seen = 0, {}
+        for _, member in pairs(type(members) == "table" and members or {}) do
+            if type(member) ~= "table" or type(member.id) ~= "number" or member.id <= 0
+                or member.id ~= member.id or member.id == math.huge or member.id % 1 ~= 0 or seen[member.id] then
+                readySince = nil; return false, "Roster sinkronisasi belum valid"
+            end
+            seen[member.id] = true
+            count = count + 1
+            local ok, status = pcall(probe.ReadTeamStatus, filename(member.id))
+            if not ok or type(status) ~= "table" or status.version ~= "1.7" or status.jobId ~= game.JobId
+                or status.placeId ~= game.PlaceId or status.userId ~= member.id or type(status.at) ~= "number"
+                or status.at ~= status.at or math.abs(status.at) == math.huge
+                or os.time() - status.at > 5 or status.at - os.time() > 1 then
+                readySince = nil
+                return false, "Menunggu status terbaru " .. tostring(member.name or member.id) .. "; jalankan v1.7 pada keempat akun"
+            end
+            if status.secretBusy ~= false then
+                readySince = nil
+                return false, tostring(member.name or member.id) .. " masih menangani bos rahasia"
+            end
+        end
+        if count ~= 4 then readySince = nil; return false, "Menunggu empat anggota party" end
+        readySince = readySince or now
+        if now - readySince < (config.SecretResumeStableSeconds or 1) then return false, "Memastikan keempat akun sudah selesai bos rahasia" end
+        return true
+    end
+    return api
+end
+return Sync
+end)()
+
+local PartyRuntime = (function()
+-- Live create/join/start coordinator with owner-only Auto Raid and Try Again care.
+local Runtime = {}
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+
+local function positiveInteger(value)
+    return type(value) == "number" and value > 0 and value < math.huge and value % 1 == 0
+end
+
+-- Native list uses leaderId + leader(username) + n(count), not the full Party schema.
+-- Missing state is kept as "listed": availability is checked again by the join response.
+function Runtime.NormalizeDirectory(response)
+    if type(response) ~= "table" or response.ok ~= true or type(response.parties) ~= "table" then
+        return nil, "Respons list tidak memiliki ok=true dan tabel parties"
+    end
+    local entries = {}
+    for _, entry in pairs(response.parties) do
+        if type(entry) ~= "table" or not positiveInteger(entry.id) or not positiveInteger(entry.leaderId)
+            or type(entry.leader) ~= "string" or not entry.leader:match("^[%w_]+$")
+            or type(entry.boss) ~= "string" or not positiveInteger(entry.diff)
+            or not positiveInteger(entry.n) or entry.n > 4
+            or (entry.state ~= nil and type(entry.state) ~= "string") then
+            return nil, "Format entri list Raid berubah; join ditunda"
+        end
+        entries[#entries + 1] = { id = entry.id, leader = entry.leaderId, leaderName = entry.leader,
+            boss = entry.boss, diff = entry.diff, memberCount = entry.n, state = entry.state or "listed" }
+    end
+    return entries
+end
+
+function Runtime.Boot(config)
+    if type(ENV.RaidPartyProbe) == "table" and type(ENV.RaidPartyProbe.Stop) == "function" then
+        pcall(ENV.RaidPartyProbe.Stop)
+    end
+    if type(ENV.__RaidPartyPanel) == "table" then pcall(ENV.__RaidPartyPanel.Close) end
+    local boot = { State = "STARTING", Message = "Menyiapkan Raid party", connections = {} }
+    ENV.__RaidPartyPanel = boot
+    local ok, why = pcall(function()
+        local gui = Instance.new("ScreenGui")
+        boot.Gui = gui
+        gui.Name, gui.ResetOnSpawn, gui.DisplayOrder, gui.Enabled = "AnimeRaidPartyStatus", false, 1000, true
+        local parented = pcall(function() gui.Parent = game:GetService("CoreGui") end)
+        if not parented then
+            local player = game:GetService("Players").LocalPlayer
+            gui.Parent = player and player:FindFirstChildOfClass("PlayerGui")
+            assert(gui.Parent, "PlayerGui belum tersedia")
+        end
+        local frame = Instance.new("Frame")
+        frame.Size, frame.Position = UDim2.new(0, 390, 0, 174), UDim2.new(0, 12, 0, 140)
+        frame.BackgroundColor3, frame.Parent = Color3.fromRGB(28, 28, 38), gui
+        local label = Instance.new("TextLabel")
+        boot.Label = label
+        label.Position, label.Size = UDim2.new(0, 12, 0, 8), UDim2.new(1, -24, 0, 116)
+        label.BackgroundTransparency, label.TextColor3 = 1, Color3.fromRGB(240, 240, 245)
+        label.TextSize, label.Font, label.TextWrapped = 15, Enum.Font.Code, true
+        label.TextXAlignment, label.TextYAlignment = Enum.TextXAlignment.Left, Enum.TextYAlignment.Top
+        label.Parent = frame
+        local function button(text, x, callback)
+            local object = Instance.new("TextButton")
+            object.Text, object.TextSize = text, 14
+            object.Size, object.Position = UDim2.new(0, 174, 0, 32), UDim2.new(0, x, 0, 132)
+            object.BackgroundColor3, object.TextColor3 = Color3.fromRGB(55, 62, 85), Color3.fromRGB(255, 255, 255)
+            object.Parent = frame
+            boot.connections[#boot.connections + 1] = object.Activated:Connect(callback)
+        end
+        button("Salin log", 12, function() if boot.Probe then boot.Probe.Copy() end end)
+        button("Hentikan", 204, function() if boot.Probe then boot.Probe.Stop() else boot.Close() end end)
+    end)
+    if not ok then warn("Panel Raid: " .. tostring(why)) end
+    function boot.Set(state, message)
+        boot.State, boot.Message = state, tostring(message)
+        local text = "RAID PARTY v1.7 | " .. tostring(boot.Role or "startup") .. "\n" .. state .. "\n" .. boot.Message
+        if text ~= boot.LastText then
+            boot.LastText = text
+            print(text)
+            if boot.Label then pcall(function() boot.Label.Text = text end) end
+        end
+    end
+    function boot.Close()
+        for _, connection in ipairs(boot.connections) do pcall(function() connection:Disconnect() end) end
+        boot.connections = {}
+        if boot.Gui then pcall(function() boot.Gui:Destroy() end); boot.Gui = nil end
+    end
+    function boot.Fail(message)
+        boot.Set("STARTUP_ERROR", message)
+        warn("Raid party gagal: " .. tostring(message))
+        if type(writefile) == "function" then
+            pcall(writefile, "raid_party_startup_error_" .. os.date("!%Y%m%d_%H%M%S") .. ".txt", tostring(message))
+        end
+    end
+    boot.Set("STARTING", "Owner: " .. tostring(config.OwnerParty) .. " | Auto-create dan auto-join aktif")
+    return boot
+end
+
+function Runtime.Attach(probe, config, boot, careModule, voteModule, secretModule, syncModule)
+    local players, player = game:GetService("Players"), game:GetService("Players").LocalPlayer
+    local core, active, busy, listing = probe.Coordinator, true, false, false
+    local nextList, lastStatus, lastFailure = 0, "", ""
+    local directory, directoryAt, directoryError = nil, nil, nil
+    local emptySince, nextCacheCheck, cacheChecking, absencePending = nil, 0, false, false
+    local cacheCheckMessage = ""
+    local cacheKey = tostring(game.PlaceId) .. ":" .. tostring(game.JobId) .. ":" .. tostring(player.UserId)
+    local cache = ENV.__RaidPartyRoomState
+    if type(cache) ~= "table" or cache.key ~= cacheKey then
+        cache = { key = cacheKey }
+        ENV.__RaidPartyRoomState = cache
+    end
+    local api = {}
+    probe.Care = careModule.new(probe, config, player, cache)
+    probe.Voter = voteModule.new(probe, config, player, cache)
+    probe.Secret = secretModule.new(probe, config, player, cache)
+    probe.TeamSync = syncModule.new(probe, config, player)
+    boot.Probe, boot.Role = probe, probe.Role
+    probe.Panel = boot
+    local function display(state, message)
+        boot.Set(state, message)
+        local signature = state .. ":" .. tostring(message)
+        if signature ~= lastStatus then
+            lastStatus = signature
+            probe.Record("coordinator_status", { state = state, message = message, role = probe.Role })
+            probe.Save()
+        end
+    end
+    local function ownerInServer()
+        local wanted = string.lower(config.OwnerParty:match("^%s*(.-)%s*$"))
+        for _, account in ipairs(players:GetPlayers()) do
+            if string.lower(account.Name) == wanted then return { id = account.UserId, name = account.Name } end
+        end
+    end
+    local function requestMutation(command, now)
+        busy = true
+        local joining, starting = command.kind == "join", command.kind == "start"
+        local token = { kind = command.kind, at = now, partyId = command.partyId }
+        cache.pending = token -- survives a rerun even when the remote yields or loses its response
+        if starting then display("STARTING_RAID", "Party 4/4; mengirim start untuk room #" .. command.partyId)
+        elseif joining then display("JOINING_ROOM", "Join room #" .. command.partyId .. " milik " .. config.OwnerParty)
+        else display("CREATING_ROOM", "Mengirim create: " .. command.boss .. " | difficulty " .. command.difficulty) end
+        task.spawn(function()
+            local ok, response
+            if starting then ok, response = pcall(probe.Request, "start")
+            elseif joining then
+                -- Confirmed manual call: Raid:InvokeServer("join", numericPartyId, nil).
+                ok, response = pcall(probe.Request, "join", command.partyId, nil)
+            else ok, response = pcall(probe.Request, "create", command.difficulty, command.boss) end
+            if ok and type(response) == "table" and type(response.ok) == "boolean" then
+                if response.ok and type(response.party) == "table" then
+                    cache.party = response.party
+                    cache.partyAckAt = os.clock()
+                    if not starting and cache.pending == token then cache.pending = nil end
+                elseif not response.ok and cache.pending == token then cache.pending = nil end
+                if response.ok and starting then probe.Care.MarkStarted(command.partyId) end
+            end
+            if active then
+                core.Complete(command.id, ok and response or nil, os.clock(), not ok)
+                busy = false
+                if ok and type(response) == "table" and response.ok and starting then
+                    display("START_ACCEPTED", "Server menerima start; menunggu fase vote/fight.")
+                elseif ok and type(response) == "table" and response.ok and type(response.party) == "table" then
+                    if joining then display("ROOM_JOINED", "Server menerima join room #" .. tostring(response.party.id) .. ". Menunggu owner.")
+                    else display("ROOM_CREATED", "Room #" .. tostring(response.party.id) .. " dibuat. Menunggu anggota (maks. 4).") end
+                elseif ok and type(response) == "table" and response.ok == false then
+                    lastFailure = tostring(response.msg or (command.kind .. " ditolak server; lihat log"))
+                    directory, directoryAt = nil, nil
+                    display("SERVER_REJECTED", lastFailure)
+                else display("WAIT_CONFIRMATION", "Hasil " .. command.kind .. " belum pasti; request tidak dikirim ulang. Lihat log.") end
+            end
+        end)
+    end
+    local function refreshDirectory(now)
+        if listing or now < nextList then return end
+        nextList, listing = now + 5, true
+        task.spawn(function()
+            -- Exact signature observed in both Madium logs: ("list", nil, nil).
+            local ok, response = pcall(probe.Request, "list", nil, nil)
+            if active then
+                probe.Record("directory_snapshot", { ok = ok, response = response })
+                directory, directoryAt, directoryError = nil, nil, nil
+                if ok then
+                    directory, directoryError = Runtime.NormalizeDirectory(response)
+                    if directory then directoryAt = os.clock() end
+                else directoryError = "List gagal: " .. tostring(response) end
+                if directoryError then probe.Record("directory_error", { message = directoryError }) end
+                probe.Save()
+            end
+            listing = false
+        end)
+    end
+    local function reconcileEmptyParty(sample, now)
+        if sample.party ~= nil or sample.inRaid ~= false or not cache.party or cache.pending then
+            emptySince = nil
+            return false
+        end
+        -- A just-accepted create/join may not have reached the native UI yet.
+        if type(cache.partyAckAt) == "number" and now - cache.partyAckAt < (config.RequestTimeout or 15) then
+            emptySince = nil
+            if cache.party.state == "fight" or cache.party.state == "vote" then
+                display("WAIT_NATIVE_SYNC", "Native Party kosong dan InRaid=false; menunggu sinkronisasi hasil server terbaru.")
+                return true
+            end
+            return false
+        end
+        emptySince = emptySince or sample.at
+        display("CHECK_OLD_PARTY", "Native Party kosong, InRaid=false. Memeriksa room cache #" .. tostring(cache.party.id)
+            .. (cacheCheckMessage ~= "" and (" | " .. cacheCheckMessage) or ""))
+        if sample.at - emptySince < (config.EmptyPartyGraceSeconds or 2) or cacheChecking or now < nextCacheCheck then
+            return true
+        end
+        local oldParty = cache.party
+        cacheChecking, nextCacheCheck = true, now + 5
+        probe.Record("party_cache_check", { cachedPartyId = oldParty.id, cachedState = oldParty.state,
+            nativeParty = "<nil>", inRaid = sample.inRaid, emptySeconds = sample.at - emptySince })
+        task.spawn(function()
+            local ok, response = pcall(probe.Request, "list", nil, nil)
+            local entries, why
+            if ok then entries, why = Runtime.NormalizeDirectory(response) else why = tostring(response) end
+            if active and probe.Stats().active then
+                local latest = probe.Snapshot()
+                local stillEmpty = latest.ready and latest.party == nil and latest.inRaid == false
+                    and latest.at and os.clock() - latest.at <= 4
+                if entries and stillEmpty and cache.party == oldParty and not cache.pending then
+                    local oldRoomPresent, ownedRoom
+                    for _, entry in ipairs(entries) do
+                        if entry.id == oldParty.id then oldRoomPresent = true end
+                        if entry.leader == player.UserId then ownedRoom = entry.id end
+                    end
+                    if probe.Role == "owner" and ownedRoom then
+                        cacheCheckMessage = "Server masih mencatat room #" .. ownedRoom .. "; menunggu state native"
+                        probe.Record("party_cache_preserved", { cachedPartyId = oldParty.id, serverPartyId = ownedRoom })
+                    elseif oldRoomPresent and core.Status().pending then
+                        cacheCheckMessage = "Room masih ada; menunggu konfirmasi request yang telah diterima"
+                    else
+                        cache.party, cache.partyAckAt, cache.retryOffer = nil, nil, nil
+                        cache.startedPartyId, cache.petVoteAttempt, cache.nextAutoRepair = nil, nil, nil
+                        directory, directoryAt, directoryError = entries, os.clock(), nil
+                        absencePending, emptySince, cacheCheckMessage = true, nil, ""
+                        probe.Record("party_cache_cleared", { oldPartyId = oldParty.id,
+                            oldState = oldParty.state, oldRoomPresent = oldRoomPresent == true,
+                            reason = probe.Role == "owner" and "Native inactive and server lists no owned party"
+                                or "Native membership absent; return to fresh owner directory" })
+                    end
+                elseif not entries then
+                    cacheCheckMessage = "Cek server gagal: " .. tostring(why)
+                    probe.Record("party_cache_check_error", { message = tostring(why), response = response })
+                end
+                probe.Save()
+            end
+            cacheChecking = false
+        end)
+        return true
+    end
+    function api.Tick(now)
+        if not active or not probe.Stats().active then return end
+        now = now or os.clock()
+        probe.Secret.Tick(now)
+        local secretBusy = probe.Secret.IsBlocking(now) or probe.SecretInFight()
+        probe.TeamSync.Publish(secretBusy, now)
+        if config.PauseRaidForSecretBoss and secretBusy then
+            display("SECRET_BOSS", "Menunggu bos rahasia selesai; lalu kembali Raid | " .. probe.Secret.Status().state)
+            return
+        end
+        local sample = probe.Snapshot()
+        if not sample.ready or not sample.at or now - sample.at > 4 then
+            display("WAIT_READER", sample.message or "Menunggu state Raid terbaru; create belum dikirim")
+            return
+        end
+        local partyGone, partyAbsentConfirmed = absencePending, absencePending
+        absencePending = false
+        if type(sample.party) == "table" then cache.party = sample.party
+        elseif cache.party and not cache.pending
+            and (cache.party.boss ~= config.RaidBoss or cache.party.diff ~= config.RaidDifficulty) then
+            probe.Record("target_cache_cleared", { oldPartyId = cache.party.id,
+                oldBoss = cache.party.boss, oldDifficulty = cache.party.diff,
+                targetBoss = config.RaidBoss, targetDifficulty = config.RaidDifficulty,
+                reason = "Native Party is empty and cached party belongs to the previous target" })
+            cache.party, cache.retryOffer, partyGone = nil, nil, true
+        end
+        if reconcileEmptyParty(sample, now) then return end
+        local party = sample.party or cache.party
+        probe.Voter.Tick(sample, now) -- both roles can vote, even while owner waits for start confirmation
+        probe.Care.Tick(sample, now)
+        if probe.Care.BlockingRetry() then
+            display("TRY_AGAIN", "Raid kalah: " .. probe.Care.Status().retry .. " | room #" .. tostring(party and party.id))
+            return
+        end
+        if cache.pending and cache.pending.kind == "start" and type(sample.party) == "table"
+            and sample.party.id == cache.pending.partyId and sample.party.leader == player.UserId
+            and (sample.inRaid or sample.party.state == "vote" or sample.party.state == "fight") then
+            probe.Care.MarkStarted(sample.party.id)
+            cache.pending = nil
+        end
+        if cache.pending and type(sample.party) == "table" and type(sample.party.members) == "table" then
+            local nativeMember = false
+            for _, member in pairs(sample.party.members) do
+                if type(member) == "table" and member.id == player.UserId then nativeMember = true end
+            end
+            if nativeMember and ((cache.pending.kind == "create" and sample.party.leader == player.UserId
+                and sample.party.boss == config.RaidBoss and sample.party.diff == config.RaidDifficulty)
+                or (cache.pending.kind == "join" and sample.party.id == cache.pending.partyId)) then
+                cache.pending = nil
+            end
+        end
+        if cache.pending then
+            local age = now - cache.pending.at
+            local pendingState = cache.pending.kind == "start" and "STARTING_RAID"
+                or cache.pending.kind == "join" and "JOINING_ROOM" or "CREATING_ROOM"
+            display(age >= (config.RequestTimeout or 15) and "WAIT_CONFIRMATION" or pendingState,
+                "Request " .. tostring(cache.pending.kind) .. " sudah dikirim; menunggu konfirmasi agar tidak dikirim ganda.")
+            return
+        end
+        if probe.Role == "owner" and config.AutoStart and party and party.state == "lobby"
+            and type(sample.party) ~= "table" then
+            display("WAIT_NATIVE_ROSTER", "Menunggu roster native terbaru sebelum start; tidak memakai cache sebagai konfirmasi 4/4.")
+            return
+        end
+        local owner = probe.Role == "owner" and { id = player.UserId, name = player.Name } or ownerInServer()
+        local memberCount = 0
+        if party and type(party.members) == "table" then for _ in pairs(party.members) do memberCount = memberCount + 1 end end
+        if probe.Role == "owner" and config.AutoStart and party and party.state == "lobby" and memberCount == 4
+            and party.leader == player.UserId and party.boss == config.RaidBoss and party.diff == config.RaidDifficulty
+            and type(sample.party) == "table" then
+            local ready, why = probe.TeamSync.Ready(party.members, now)
+            if not ready then display("WAIT_SECRET_TEAM", why); return end
+        end
+        local freshDirectory = directoryAt and now - directoryAt <= 6 and directory or nil
+        local command = core.Step({ owner = owner, party = party, inRaid = sample.inRaid, partyGone = partyGone,
+            partyAbsentConfirmed = partyAbsentConfirmed, directory = freshDirectory }, now)
+        local status = core.Status()
+        if command then
+            assert((command.kind == "create" or command.kind == "start") and probe.Role == "owner"
+                or command.kind == "join" and probe.Role == "member",
+                "Operasi belum diaktifkan: " .. tostring(command.kind))
+            if not busy then requestMutation(command, now) end
+        else
+            local suffix = party and (" | room #" .. tostring(party.id)) or ""
+            if status.state == "VOTING" then suffix = suffix .. " | Pet kiri: " .. probe.Voter.Status().state end
+            if probe.Role == "owner" and status.state == "IN_RAID" then
+                suffix = suffix .. " | Auto Raid: " .. probe.Care.Status().autoRaid
+            end
+            if status.state == "COOLDOWN" and lastFailure ~= "" then suffix = suffix .. " | " .. lastFailure end
+            if status.state == "WAIT_DIRECTORY" and directoryError then display("DIRECTORY_ERROR", directoryError)
+            else display(status.state, status.message .. suffix) end
+            if not party and owner and not sample.inRaid and probe.Role == "member"
+                and status.state ~= "NOT_CONFIGURED" then refreshDirectory(now) end
+        end
+    end
+    function api.Stop() active = false; boot.Close() end
+    display("RUNNING", probe.Role == "owner" and "Auto-create aktif; memeriksa party saat ini." or "Menunggu owner di server yang sama.")
+    task.spawn(function()
+        while active and probe.Stats().active do
+            local ok, message = pcall(api.Tick)
+            if not ok then display("RUNNER_ERROR", tostring(message)) end
+            task.wait(config.PollSeconds or 0.5)
+        end
+    end)
+    return api
+end
+
+return Runtime
+end)()
+
+local boot = PartyRuntime.Boot(Config)
+local ok, result = pcall(function()
+-- Standalone: passive Raid protocol probe. The one-file bundle also attaches a create/join runner.
+-- Request is an explicit adapter API; passive Poll and native hooks never create/join/start/leave.
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+if type(ENV.RaidPartyProbe) == "table" and type(ENV.RaidPartyProbe.Stop) == "function" then
+    pcall(ENV.RaidPartyProbe.Stop)
+end
+local pack = table.pack or function(...) return { n = select("#", ...), ... } end
+local unpackValues = table.unpack or unpack
+local Players = game:GetService("Players")
+local Storage = game:GetService("ReplicatedStorage")
+local Http = game:GetService("HttpService")
+local player = Players.LocalPlayer
+assert(player, "Tunggu sampai akun masuk game")
+local remotes = Storage:FindFirstChild("Remotes")
+local target = remotes and remotes:FindFirstChild("Raid")
+assert(target and target:IsA("RemoteFunction"), "Remote Raid belum tersedia atau format game berubah")
+local jsonEncode = Http.JSONEncode
+local getFullName = game.GetFullName
+local bridge = ENV.__RaidPartyProbeBridgeV1
+if type(bridge) ~= "table" then bridge = {}; ENV.__RaidPartyProbeBridgeV1 = bridge end
+local active, started = true, os.clock()
+local rows, pending, pendingChars, nextId = {}, {}, 0, 0
+local stats = { events = 0, calls = 0, returns = 0, errors = 0, droppedFileEvents = 0, observerErrors = 0 }
+local connections, readApi, readApiError = {}, nil, ""
+local profileApi, secretApi
+local secretFromEvent = false
+local lastSignature, lastReadSignature, lastFlush = nil, nil, os.clock()
+local fileReady, fileError, flushing = false, "", false
+local api = { Version = "1.7" }
+local snapshot = { ready = false, message = "Menunggu pembaca state Raid" }
+local coordinator = PartyCore.new(Config, player.Name, player.UserId)
+api.Config, api.Coordinator = Config, coordinator
+api.Role, api.Stage = coordinator.Status().role, "auto_raid"
+api.Purpose = "Four-account Raid, leftmost pet voting, Auto Raid, Try Again, native Always Fight secret preference, and team resume after secret fights"
+
+local filename = "raid_party_probe_" .. tostring(player.UserId) .. "_" .. os.date("!%Y%m%d_%H%M%S")
+    .. "_" .. tostring(math.floor(os.clock() * 1000000) % 1000000) .. ".jsonl"
+local function keys(value)
+    local result = {}
+    for key in next, value do
+        if type(key) == "string" or type(key) == "number" then result[#result + 1] = key end
+    end
+    table.sort(result, function(a, b) return tostring(a) < tostring(b) end)
+    return result
+end
+local function safe(value, depth, seen, budget)
+    budget.left = budget.left - 1
+    if budget.left < 0 then return "<node limit>" end
+    local kind = type(value)
+    if kind == "nil" then return "<nil>" end
+    if kind == "boolean" then return value end
+    if kind == "number" then return value == value and math.abs(value) < math.huge and value or "<nonfinite>" end
+    if kind == "string" then return #value <= 1000 and value or string.sub(value, 1, 1000) .. "<truncated>" end
+    if typeof and typeof(value) == "Instance" then
+        local ok, name = pcall(getFullName, value)
+        return { instance = ok and name or "<destroyed>" }
+    end
+    if kind ~= "table" then return "<" .. kind .. ">" end
+    if seen[value] then return "<cycle/repeated reference>" end
+    if depth >= 10 then return "<depth limit>" end
+    seen[value] = true
+    local out, order = {}, keys(value)
+    for index = 1, math.min(#order, 120) do
+        local key = order[index]
+        out[tostring(key)] = safe(rawget(value, key), depth + 1, seen, budget)
+    end
+    if #order > 120 then out.__truncatedFields = #order - 120 end
+    return out
+end
+local function add(kind, data)
+    if not active then return false end
+    local ok, encoded = pcall(function()
+        local event = { event = kind, seq = stats.events + 1, at = os.clock() - started,
+            data = safe(data, 0, {}, { left = 5000 }) }
+        return jsonEncode(Http, event)
+    end)
+    if not ok then stats.observerErrors = stats.observerErrors + 1; return false end
+    rows[#rows + 1] = encoded
+    if #rows > 300 then table.remove(rows, 1) end
+    if pendingChars + #encoded + 1 <= 2000000 then
+        pending[#pending + 1] = encoded
+        pendingChars = pendingChars + #encoded + 1
+    else stats.droppedFileEvents = stats.droppedFileEvents + 1 end
+    stats.events = stats.events + 1
+    return true
+end
+local function packed(values, first)
+    local result = { n = values.n - first + 1, values = {} }
+    for index = first, values.n do result.values[tostring(index - first + 1)] = values[index] == nil and "<nil>" or values[index] end
+    return result
+end
+api.Record = add
+function api.Snapshot() return snapshot end
+function api.Request(...)
+    assert(active, "Raid party sudah dihentikan")
+    local args = pack(...)
+    add("coordinator_call", { args = packed(args, 1) })
+    api.Save()
+    local result = pack(pcall(function() return target:InvokeServer(unpackValues(args, 1, args.n)) end))
+    add("coordinator_return", { ok = result[1], values = packed(result, 2) })
+    api.Save()
+    if not result[1] then error(result[2], 0) end
+    return unpackValues(result, 2, result.n)
+end
+function api.SetRaidAutoOn()
+    assert(active, "Raid party sudah dihentikan")
+    local setting = remotes:FindFirstChild("Setting")
+    assert(setting and setting:IsA("RemoteEvent"), "Remote Setting belum tersedia")
+    add("auto_raid_setting_call", { remote = "Setting", key = "raidAuto", value = true })
+    api.Save()
+    local ok, message = pcall(function() setting:FireServer("raidAuto", true) end)
+    add("auto_raid_setting_sent", { ok = ok, message = ok and "Menunggu konfirmasi state" or tostring(message) })
+    api.Save()
+    if not ok then error(message, 0) end
+    return true -- FireServer is delivery only; confirmation comes from the next native state.
+end
+function api.TryAgain()
+    assert(active, "Raid party sudah dihentikan")
+    local revive = remotes:FindFirstChild("Revive")
+    assert(revive and revive:IsA("RemoteFunction"), "Remote Revive belum tersedia")
+    add("try_again_call", { remote = "Revive", action = "again" })
+    api.Save()
+    local result = pack(pcall(function() return revive:InvokeServer("again") end))
+    add("try_again_return", { ok = result[1], values = packed(result, 2) })
+    api.Save()
+    if not result[1] then error(result[2], 0) end
+    return unpackValues(result, 2, result.n)
+end
+function api.Export() return table.concat(rows, "\n") .. "\n" end
+function api.Save()
+    if type(writefile) ~= "function" then return false, "writefile tidak tersedia; gunakan RaidPartyProbe.Copy()" end
+    if flushing then return false, "File sedang ditulis" end
+    if #pending == 0 and fileReady then return true, filename end
+    flushing = true
+    local batch = pending
+    pending, pendingChars = {}, 0
+    local ok, message
+    if fileReady and type(appendfile) == "function" then
+        ok, message = pcall(appendfile, filename, table.concat(batch, "\n") .. "\n")
+    else ok, message = pcall(writefile, filename, api.Export()) end
+    flushing = false
+    if ok then fileReady, fileError = true, ""
+    else
+        fileError = tostring(message)
+        local later = pending
+        pending, pendingChars = batch, 0
+        for _, line in ipairs(later) do pending[#pending + 1] = line end
+        for _, line in ipairs(pending) do pendingChars = pendingChars + #line + 1 end
+    end
+    return ok, ok and filename or fileError
+end
+function api.Copy()
+    if type(setclipboard) ~= "function" then return false, "setclipboard tidak tersedia" end
+    return pcall(setclipboard, api.Export())
+end
+function api.Stats()
+    return { active = active, file = filename, fileReady = fileReady, fileError = fileError,
+        role = api.Role or "unconfigured", stage = api.Stage or "probe",
+        events = stats.events, calls = stats.calls, returns = stats.returns, errors = stats.errors,
+        observerErrors = stats.observerErrors, droppedFileEvents = stats.droppedFileEvents }
+end
+function api.Stop()
+    if not active then return end
+    add("stop", api.Stats())
+    api.Save()
+    active = false
+    if type(api.Coordinator) == "table" and type(api.Coordinator.Stop) == "function" then
+        pcall(api.Coordinator.Stop)
+    end
+    if type(api.Runner) == "table" then pcall(api.Runner.Stop) end
+    for _, connection in ipairs(connections) do pcall(function() connection:Disconnect() end) end
+    if bridge.owner == api then bridge.capture, bridge.result, bridge.owner = nil, nil, nil end
+end
+local function withIdentity(fn)
+    local previous
+    if type(getthreadidentity) == "function" then
+        local ok, value = pcall(getthreadidentity)
+        if ok then previous = value end
+    end
+    local changed = false
+    if previous ~= nil and type(setthreadidentity) == "function" then changed = pcall(setthreadidentity, 2) end
+    local result = pack(pcall(fn))
+    if changed then pcall(setthreadidentity, previous) end
+    if not result[1] then error(result[2], 0) end
+    return unpackValues(result, 2, result.n)
+end
+function api.SecretInFight()
+    if secretApi and type(secretApi.InFight) == "function" then
+        local ok, value = pcall(withIdentity, secretApi.InFight)
+        if ok and type(value) == "boolean" then return value or secretFromEvent end
+    end
+    return secretFromEvent
+end
+function api.ActivateSecretChoice(button)
+    assert(active, "Raid party sudah dihentikan")
+    return withIdentity(function()
+        if type(getconnections) == "function" then
+            for _, signalName in ipairs({ "Activated", "MouseButton1Click" }) do
+                local ok, listeners = pcall(getconnections, button[signalName])
+                if ok and type(listeners) == "table" then
+                    local eligible = {}
+                    for _, connection in ipairs(listeners) do
+                        if connection.Enabled ~= false and type(connection.Fire) == "function" then eligible[#eligible + 1] = connection end
+                    end
+                    if #eligible > 0 then
+                        for _, connection in ipairs(eligible) do connection:Fire() end
+                        return { dispatched = true, signal = signalName, listeners = #eligible }
+                    end
+                end
+            end
+        end
+        if type(firesignal) == "function" then
+            firesignal(button.Activated)
+            return { dispatched = true, signal = "Activated", method = "firesignal" }
+        end
+        error("Executor tidak menyediakan firesignal atau callback tombol yang dapat dijalankan", 0)
+    end)
+end
+function api.WriteTeamStatus(filename, value)
+    assert(type(writefile) == "function", "writefile tidak tersedia untuk status antar akun")
+    writefile(filename, jsonEncode(Http, value))
+end
+function api.ReadTeamStatus(filename)
+    assert(type(readfile) == "function", "readfile tidak tersedia untuk status antar akun")
+    return Http:JSONDecode(readfile(filename))
+end
+local function loadReader()
+    if readApi then return end
+    local client = Storage:FindFirstChild("Client")
+    local module = client and client:FindFirstChild("RaidUI")
+    if not module then snapshot.message = "Modul Client.RaidUI belum tersedia"; return end
+    local ok, result = pcall(withIdentity, function() return require(module) end)
+    if ok and type(result) == "table" then
+        readApi = result
+        local exports = {}
+        for _, key in ipairs(keys(result)) do exports[tostring(key)] = type(rawget(result, key)) end
+        add("raid_ui_exports", exports)
+    else
+        local message = tostring(result)
+        snapshot.message = "Gagal memuat RaidUI: " .. message
+        if message ~= readApiError then readApiError = message; add("reader_error", { message = message }) end
+    end
+end
+function api.Poll()
+    if not active then return end
+    snapshot = { ready = false, message = "Membaca state Raid", at = os.clock() }
+    loadReader()
+    if readApi and type(readApi.Party) == "function" then
+        local ok, party = pcall(withIdentity, readApi.Party)
+        if ok then
+            if party ~= nil and type(party) ~= "table" then
+                local message = "RaidUI.Party returned " .. type(party)
+                if message ~= readApiError then readApiError = message; add("reader_schema_error", { message = message }) end
+                snapshot.message = message
+                return
+            end
+            local signature = party == nil and "nil" or tostring(party.id) .. ":" .. tostring(party.leader)
+                .. ":" .. tostring(party.state) .. ":" .. tostring(party.boss) .. ":" .. tostring(party.diff)
+                .. ":auto=" .. tostring(party.auto)
+            if type(party) == "table" then
+                signature = signature .. ":voteT0=" .. tostring(party.voteT0)
+                for _, key in ipairs(keys(type(party.votes) == "table" and party.votes or {})) do
+                    signature = signature .. ":v=" .. tostring(key) .. "=" .. tostring(party.votes[key])
+                end
+                for _, key in ipairs(keys(type(party.cands) == "table" and party.cands or {})) do
+                    local candidate = party.cands[key]
+                    signature = signature .. ":cand=" .. tostring(key) .. "=" .. tostring(type(candidate) == "table" and candidate.owner)
+                end
+            end
+            if type(party) == "table" then
+                for _, key in ipairs(keys(type(party.members) == "table" and party.members or {})) do
+                    local member = party.members[key]
+                    signature = signature .. ":" .. tostring(type(member) == "table" and member.id or "?")
+                end
+            end
+            if signature ~= lastSignature then
+                lastSignature = signature
+                add("native_party", { party = party == nil and "<nil>" or party })
+            end
+            local fightOk, inRaid = false, nil
+            if type(readApi.InRaid) == "function" then fightOk, inRaid = pcall(withIdentity, readApi.InRaid) end
+            if fightOk and type(inRaid) == "boolean" then
+                snapshot = { ready = true, party = party, inRaid = inRaid, at = os.clock() }
+                local readSignature = signature .. ":inRaid=" .. tostring(inRaid)
+                if readSignature ~= lastReadSignature then
+                    lastReadSignature = readSignature
+                    add("native_state", { partyId = party and party.id or "<nil>",
+                        partyState = party and party.state or "<nil>", inRaid = inRaid,
+                        source = "RaidUI.Party and RaidUI.InRaid; no cached values" })
+                end
+                if profileApi and type(profileApi.Data) == "function" then
+                    local dataOk, data = pcall(withIdentity, profileApi.Data)
+                    if dataOk and type(data) == "table" and type(data.raidAuto) == "boolean" then
+                        snapshot.profileRaidAuto = data.raidAuto
+                    end
+                end
+            else snapshot.message = "RaidUI.InRaid belum dapat dibaca; create ditunda" end
+        else
+            snapshot.message = "RaidUI.Party gagal: " .. tostring(party)
+            if snapshot.message ~= readApiError then
+                readApiError = snapshot.message; add("reader_error", { message = snapshot.message })
+            end
+        end
+    end
+    return snapshot
+end
+bridge.target, bridge.owner = target, api
+bridge.capture = function(args)
+    nextId, stats.calls = nextId + 1, stats.calls + 1
+    add("raid_call", { id = nextId, args = packed(args, 1) })
+    return { id = nextId, owner = api }
+end
+bridge.result = function(token, result)
+    stats.returns = stats.returns + 1
+    if not result[1] then stats.errors = stats.errors + 1 end
+    add("raid_return", { id = token.id, ok = result[1], values = packed(result, 2) })
+end
+local installed = bridge.installed == true
+if not installed and type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
+    local original
+    local callback = function(self, ...)
+        local method = getnamecallmethod()
+        local token
+        if self == bridge.target and method == "InvokeServer" and bridge.capture then
+            local ok, value = pcall(bridge.capture, pack(...))
+            if ok then token = value end
+        end
+        if type(setnamecallmethod) == "function" then setnamecallmethod(method) end
+        if not token then return original(self, ...) end
+        local result = pack(pcall(original, self, ...))
+        if bridge.result and token.owner == bridge.owner then pcall(bridge.result, token, result) end
+        if not result[1] then error(result[2], 0) end
+        return unpackValues(result, 2, result.n)
+    end
+    if type(newcclosure) == "function" then
+        local ok, wrapped = pcall(newcclosure, callback)
+        if ok then callback = wrapped end
+    end
+    local ok, old = pcall(hookmetamethod, game, "__namecall", callback)
+    if ok and type(old) == "function" then original, bridge.installed, installed = old, true, true end
+end
+add("session", { version = api.Version, account = player.Name, userId = player.UserId,
+    role = api.Role or "unconfigured", ownerParty = api.Config and api.Config.OwnerParty or "",
+    configuredPartySize = api.Config and api.Config.PartySize or 4, stage = api.Stage or "probe",
+    raidBoss = api.Config and api.Config.RaidBoss or "", raidDifficulty = api.Config and api.Config.RaidDifficulty or 0,
+    autoStart = api.Config and api.Config.AutoStart == true or false,
+    autoVoteLeftmost = api.Config and api.Config.AutoVoteLeftmost == true or false,
+    keepAutoRaidOn = api.Config and api.Config.KeepAutoRaidOn == true or false,
+    retryOnDefeat = api.Config and api.Config.RetryOnDefeat == true or false,
+    autoSecretAlwaysFight = api.Config and api.Config.AutoSecretAlwaysFight == true or false,
+    pauseRaidForSecretBoss = api.Config and api.Config.PauseRaidForSecretBoss == true or false,
+    teamStatusFiles = type(readfile) == "function" and type(writefile) == "function",
+    nativeButtonActivation = type(firesignal) == "function" or type(getconnections) == "function",
+    placeId = game.PlaceId, jobId = game.JobId, hookInstalled = installed,
+    writefile = type(writefile) == "function", appendfile = type(appendfile) == "function",
+    purpose = api.Purpose or "Observe native Raid directory/create/join; no automatic party mutations" })
+local battle = remotes:FindFirstChild("Battle")
+if battle then
+    local ok, connection = pcall(function()
+        return battle.OnClientEvent:Connect(function(name, payload)
+            if not active then return end
+            local lower = type(name) == "string" and string.lower(name) or ""
+            if lower == "state" and type(payload) == "table" then secretFromEvent = payload.secret ~= nil and payload.secret ~= false end
+            if lower == "secretend" then secretFromEvent = false end
+            if string.find(lower, "raid", 1, true) or string.find(lower, "party", 1, true)
+                or lower == "rparty" or lower == "rvoffer" or lower == "defeat"
+                or lower == "secret" or lower == "secretend"
+                or (lower == "state" and type(payload) == "table" and (payload.raid or payload.secret)) then
+                pcall(add, "raid_event", { name = name, payload = payload })
+            end
+            if api.Care then pcall(api.Care.OnBattle, lower, payload) end
+            if api.Secret then pcall(api.Secret.OnBattle, lower, payload) end
+        end)
+    end)
+    if ok then connections[#connections + 1] = connection end
+end
+ENV.RaidPartyProbe = api
+api.Save()
+print("Raid party aktif | " .. filename .. " | hook=" .. tostring(installed) .. " | role=" .. (api.Role or "unconfigured"))
+task.spawn(function()
+    local client = Storage:FindFirstChild("Client")
+    local module = client and client:FindFirstChild("GameUI")
+    if module then
+        local ok, value = pcall(withIdentity, function() return require(module) end)
+        if ok and type(value) == "table" then profileApi = value
+        else add("profile_reader_error", { message = tostring(value) }) end
+    end
+end)
+task.spawn(function()
+    local client = Storage:FindFirstChild("Client")
+    local secretModule = client and client:FindFirstChild("SecretUI")
+    if secretModule then
+        local ok, value = pcall(withIdentity, function() return require(secretModule) end)
+        if ok and type(value) == "table" then secretApi = value
+        else add("secret_reader_error", { message = tostring(value) }) end
+    end
+end)
+task.spawn(function()
+    while active do
+        if active then
+            local ok = pcall(api.Poll)
+            if not ok then stats.observerErrors = stats.observerErrors + 1 end
+            if os.clock() - lastFlush >= 2 then lastFlush = os.clock(); api.Save() end
+        end
+        task.wait(api.Config and api.Config.PollSeconds or 1)
+    end
+end)
+api.Runner = PartyRuntime.Attach(api, Config, boot, PartyCare, PartyPetVote, PartySecret, PartySync)
+if not api.Runner then print("Probe pasif: gunakan UI Raid untuk create/join; data disimpan otomatis.") end
+if not installed then warn("Hook Raid tidak tersedia: request join tidak dapat direkam oleh probe ini.") end
+return api
+
+end)
+if not ok then boot.Fail(result); return boot end
+return result
