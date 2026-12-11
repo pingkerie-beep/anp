@@ -7,10 +7,12 @@
 -- Cache party lama dicek ke server ketika native Party kosong dan InRaid=false.
 -- Pilih Selalu Lawan Dia ketika popup bos rahasia muncul; lanjut Raid setelah keempat akun siap.
 -- Keempat client Madium menggunakan Workspace yang sama untuk heartbeat status lokal.
+-- UI default minimize: klik AP untuk membuka; geser AP atau header panel untuk memindahkan.
 -- Isi OwnerParty sama pada akun owner dan alt. Tidak perlu menjalankan file Lua lain.
 
 -- Pakai konfigurasi SAMA pada empat akun. Isi USERNAME owner, bukan display name.
 local Config = {
+    StartMinimized = true, -- buka lewat tombol AP; tombol dan header panel bisa digeser
     OwnerParty = "annawebersantiag2516", -- owner yang terkonfirmasi pada log Madium
     -- Opsional: isi ketiga username alt supaya roster bisa diperiksa dengan ketat.
     Members = {}, -- contoh: { "AltSatu", "AltDua", "AltTiga" }
@@ -791,12 +793,45 @@ function Runtime.Boot(config)
         pcall(ENV.RaidPartyProbe.Stop)
     end
     if type(ENV.__RaidPartyPanel) == "table" then pcall(ENV.__RaidPartyPanel.Close) end
-    local boot = { State = "STARTING", Message = "Menyiapkan Raid party", connections = {} }
+    local boot = { State = "STARTING", Message = "Menyiapkan Raid party", connections = {},
+        Minimized = config.StartMinimized ~= false, Position = UDim2.new(1, -12, 0, 180), PanelWidth = 390 }
     ENV.__RaidPartyPanel = boot
+    local function viewport()
+        local ok, camera = pcall(function() return game:GetService("Workspace").CurrentCamera end)
+        if ok and camera and camera.ViewportSize and camera.ViewportSize.X > 0 and camera.ViewportSize.Y > 0 then
+            return camera.ViewportSize.X, camera.ViewportSize.Y
+        end
+    end
+    function boot.SetPosition(position)
+        local width, height = viewport()
+        if width then
+            boot.PanelWidth = math.min(390, math.max(120, width - 16))
+            local shownWidth, shownHeight = boot.Minimized and 44 or boot.PanelWidth, boot.Minimized and 32 or 204
+            local right = position.X.Scale * width + position.X.Offset
+            local top = position.Y.Scale * height + position.Y.Offset
+            right = math.max(math.min(shownWidth, width), math.min(right, width))
+            top = math.max(0, math.min(top, math.max(0, height - shownHeight)))
+            position = UDim2.new(position.X.Scale, right - position.X.Scale * width,
+                position.Y.Scale, top - position.Y.Scale * height)
+        end
+        boot.Position = position
+        if boot.Frame then
+            boot.Frame.Position = position
+            boot.Frame.Size = UDim2.new(0, boot.PanelWidth, 0, 204)
+        end
+        if boot.Launcher then boot.Launcher.Position = position end
+    end
+    function boot.SetMinimized(value)
+        boot.Minimized = value == true
+        if boot.Frame then boot.Frame.Visible = not boot.Minimized end
+        if boot.Launcher then boot.Launcher.Visible = boot.Minimized end
+        boot.SetPosition(boot.Position)
+    end
     local ok, why = pcall(function()
         local gui = Instance.new("ScreenGui")
         boot.Gui = gui
         gui.Name, gui.ResetOnSpawn, gui.DisplayOrder, gui.Enabled = "AnimeRaidPartyStatus", false, 1000, true
+        gui.IgnoreGuiInset = true
         local parented = pcall(function() gui.Parent = game:GetService("CoreGui") end)
         if not parented then
             local player = game:GetService("Players").LocalPlayer
@@ -804,25 +839,81 @@ function Runtime.Boot(config)
             assert(gui.Parent, "PlayerGui belum tersedia")
         end
         local frame = Instance.new("Frame")
-        frame.Size, frame.Position = UDim2.new(0, 390, 0, 174), UDim2.new(0, 12, 0, 140)
+        boot.Frame = frame
+        frame.AnchorPoint, frame.Visible = Vector2.new(1, 0), not boot.Minimized
+        frame.Size, frame.Position = UDim2.new(0, 390, 0, 204), boot.Position
         frame.BackgroundColor3, frame.Parent = Color3.fromRGB(28, 28, 38), gui
+        local header = Instance.new("Frame")
+        boot.Header = header
+        header.Size, header.Active, header.Parent = UDim2.new(1, 0, 0, 28), true, frame
+        header.BackgroundColor3 = Color3.fromRGB(43, 47, 65)
+        local title = Instance.new("TextLabel")
+        title.Text, title.TextSize, title.BackgroundTransparency = "ANIME PIXEL | v1.7", 14, 1
+        title.TextColor3, title.TextXAlignment = Color3.fromRGB(240, 240, 245), Enum.TextXAlignment.Left
+        title.Position, title.Size, title.Parent = UDim2.new(0, 12, 0, 0), UDim2.new(1, -54, 1, 0), header
+        local minimize = Instance.new("TextButton")
+        boot.MinimizeButton = minimize
+        minimize.Text, minimize.TextSize = "-", 20
+        minimize.Size, minimize.Position = UDim2.new(0, 28, 0, 22), UDim2.new(1, -34, 0, 3)
+        minimize.BackgroundColor3, minimize.TextColor3 = Color3.fromRGB(55, 62, 85), Color3.fromRGB(255, 255, 255)
+        minimize.Parent = header
+        boot.connections[#boot.connections + 1] = minimize.Activated:Connect(function() boot.SetMinimized(true) end)
         local label = Instance.new("TextLabel")
         boot.Label = label
-        label.Position, label.Size = UDim2.new(0, 12, 0, 8), UDim2.new(1, -24, 0, 116)
+        label.Position, label.Size = UDim2.new(0, 12, 0, 36), UDim2.new(1, -24, 0, 116)
         label.BackgroundTransparency, label.TextColor3 = 1, Color3.fromRGB(240, 240, 245)
         label.TextSize, label.Font, label.TextWrapped = 15, Enum.Font.Code, true
         label.TextXAlignment, label.TextYAlignment = Enum.TextXAlignment.Left, Enum.TextYAlignment.Top
         label.Parent = frame
-        local function button(text, x, callback)
+        local function button(text, scale, x, callback)
             local object = Instance.new("TextButton")
             object.Text, object.TextSize = text, 14
-            object.Size, object.Position = UDim2.new(0, 174, 0, 32), UDim2.new(0, x, 0, 132)
+            object.Size, object.Position = UDim2.new(0.5, -18, 0, 32), UDim2.new(scale, x, 0, 160)
             object.BackgroundColor3, object.TextColor3 = Color3.fromRGB(55, 62, 85), Color3.fromRGB(255, 255, 255)
             object.Parent = frame
             boot.connections[#boot.connections + 1] = object.Activated:Connect(callback)
         end
-        button("Salin log", 12, function() if boot.Probe then boot.Probe.Copy() end end)
-        button("Hentikan", 204, function() if boot.Probe then boot.Probe.Stop() else boot.Close() end end)
+        button("Salin log", 0, 12, function() if boot.Probe then boot.Probe.Copy() end end)
+        button("Hentikan", 0.5, 6, function() if boot.Probe then boot.Probe.Stop() else boot.Close() end end)
+        local launcher = Instance.new("TextButton")
+        boot.Launcher = launcher
+        launcher.Name, launcher.Text, launcher.TextSize = "OpenRaidPanel", "AP", 14
+        launcher.AnchorPoint, launcher.Size, launcher.Position = Vector2.new(1, 0), UDim2.new(0, 44, 0, 32), boot.Position
+        launcher.BackgroundColor3, launcher.TextColor3 = Color3.fromRGB(43, 47, 65), Color3.fromRGB(240, 240, 245)
+        launcher.Visible, launcher.Parent = boot.Minimized, gui
+        local suppressOpen, drag = false, nil
+        boot.connections[#boot.connections + 1] = launcher.Activated:Connect(function()
+            if not suppressOpen then boot.SetMinimized(false) end
+        end)
+        local function beginDrag(input, compact)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                suppressOpen = false
+                drag = { input = input, compact = compact, x = input.Position.X, y = input.Position.Y,
+                    position = boot.Position, moved = false }
+            end
+        end
+        boot.connections[#boot.connections + 1] = header.InputBegan:Connect(function(input) beginDrag(input, false) end)
+        boot.connections[#boot.connections + 1] = launcher.InputBegan:Connect(function(input) beginDrag(input, true) end)
+        local inputService = game:GetService("UserInputService")
+        if inputService then
+            boot.connections[#boot.connections + 1] = inputService.InputChanged:Connect(function(input)
+                if not drag then return end
+                local touch = drag.input.UserInputType == Enum.UserInputType.Touch
+                if touch and input ~= drag.input or not touch and input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+                local dx, dy = input.Position.X - drag.x, input.Position.Y - drag.y
+                if dx * dx + dy * dy >= 16 then drag.moved = true end
+                if drag.moved then
+                    if drag.compact then suppressOpen = true end
+                    local start = drag.position
+                    boot.SetPosition(UDim2.new(start.X.Scale, start.X.Offset + dx, start.Y.Scale, start.Y.Offset + dy))
+                end
+            end)
+            boot.connections[#boot.connections + 1] = inputService.InputEnded:Connect(function(input)
+                if drag and (input == drag.input or input.UserInputType == Enum.UserInputType.MouseButton1
+                    and drag.input.UserInputType == Enum.UserInputType.MouseButton1) then drag = nil end
+            end)
+        end
+        boot.SetMinimized(boot.Minimized)
     end)
     if not ok then warn("Panel Raid: " .. tostring(why)) end
     function boot.Set(state, message)
@@ -832,6 +923,7 @@ function Runtime.Boot(config)
             boot.LastText = text
             print(text)
             if boot.Label then pcall(function() boot.Label.Text = text end) end
+            if boot.Launcher then boot.Launcher.Text = state == "STARTUP_ERROR" and "AP!" or "AP" end
         end
     end
     function boot.Close()
