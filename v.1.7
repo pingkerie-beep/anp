@@ -1,5 +1,5 @@
--- VERSI 1.9 AUTO-COLLECT REWARD DI LUAR MAP | SATU FILE UNTUK EXECUTOR.
--- Ganti seluruh kode tab Madium dengan isi file ini. Panel harus bertuliskan RAID PARTY v1.9.
+-- VERSI 1.9.1 PERBAIKAN CLAIM REWARD DI LUAR MAP | SATU FILE UNTUK EXECUTOR.
+-- Ganti seluruh kode tab Madium dengan isi file ini. Panel harus bertuliskan RAID PARTY v1.9.1.
 -- Owner otomatis membuat room Raid; ketiga alt otomatis join room milik owner.
 -- Target default Twin Devils (rb_twin), Abyss (3), sesuai capture native room #3471.
 -- Owner start saat 4/4, menjaga Auto Raid ON setelah start, dan memakai native Try Again saat kalah.
@@ -7,6 +7,7 @@
 -- Cache party lama dicek ke server ketika native Party kosong dan InRaid=false.
 -- Pilih Selalu Lawan Dia ketika popup bos rahasia muncul; lanjut Raid setelah keempat akun siap.
 -- Otomatis Kumpulkan / Collect saat popup reward di luar map muncul pada owner atau member.
+-- Jika callback tidak menutup popup, gunakan Claim("offline") dan tutup popup hanya setelah server ok=true.
 -- Koordinasi memakai roster server Roblox; perangkat dan Workspace boleh berbeda.
 -- Anggota keluar / sesi macet dipulihkan lewat Give Up gratis dan back, lalu kumpul 4/4 kembali.
 -- UI default minimize: klik AP untuk membuka; geser AP atau header panel untuk memindahkan.
@@ -17,7 +18,7 @@ local Config = {
     StartMinimized = true, -- buka lewat tombol AP; tombol dan header panel bisa digeser
     OwnerParty = "annawebersantiag2516", -- owner yang terkonfirmasi pada log Madium
     -- Opsional: isi ketiga username alt supaya roster bisa diperiksa dengan ketat.
-    Members = { "mariamyoungolive8031", "danielrivera9524", "hyunwoojones8468" }, -- contoh: { "AltSatu", "AltDua", "AltTiga" }
+    Members = {}, -- contoh: { "AltSatu", "AltDua", "AltTiga" }
     RaidBoss = "rb_twin", -- Twin Devils, terkonfirmasi dari create room #3471
     RaidDifficulty = 3, -- Abyss, terkonfirmasi dari UI dan log create
     PartySize = 4,
@@ -740,7 +741,7 @@ return Secret
 end)()
 
 local PartyOfflineRewards = (function()
--- Collect only the native offline-reward notice; reward handling stays in the game's button callback.
+-- Native popup callback, followed by server-validated Claim("offline") if the popup stays open.
 local Offline = {}
 local function caption(value)
     return tostring(value or ""):gsub("<[^>]*>", ""):gsub("%s+", " "):lower():match("^%s*(.-)%s*$")
@@ -764,9 +765,16 @@ local function welcomeTitle(node, root)
     return text == "selamat datang kembali" or text == "welcome back"
 end
 local function offlinePanel(node, root)
-    if not node:IsA("GuiObject") or node:IsA("TextButton") or node:IsA("ImageButton") then return false end
-    -- Offline is the notice name in the captured native HUD. Text fallback stays local to a popup header.
+    if not node:IsA("GuiObject") and not node:IsA("ScreenGui") then return false end
+    -- Native modals can themselves be TextButton/ImageButton overlays.
     if caption(node.Name) == "offline" then return true end
+    if node:IsA("ScreenGui") or caption(node.Name) == "hud" then return false end
+    -- The captured HUD keeps each modal as one direct child; titles may have arbitrary wrappers.
+    if node.Parent and caption(node.Parent.Name) == "hud" then
+        for _, label in ipairs(node:GetDescendants()) do
+            if welcomeTitle(label, root) then return true end
+        end
+    end
     for _, child in ipairs(node:GetChildren()) do
         if welcomeTitle(child, root) then return true end
         local name = caption(child.Name)
@@ -795,29 +803,52 @@ end
 function Offline.Find(player)
     local root = player:FindFirstChildOfClass("PlayerGui")
     if not root then return nil end
-    local found
-    for _, button in ipairs(root:GetDescendants()) do
+    local panels = {}
+    for _, node in ipairs(root:GetDescendants()) do
+        if visible(node, root) and offlinePanel(node, root) then
+            local hasCollect = caption(node.Name) == "offline"
+            for _, button in ipairs(node:GetDescendants()) do
+                if (button:IsA("TextButton") or button:IsA("ImageButton")) and visible(button, root) and collectCaption(button, root) then
+                    hasCollect = true; break
+                end
+            end
+            if hasCollect then panels[#panels + 1] = node end
+        end
+    end
+    -- Prefer the innermost matched popup, rather than also treating its title wrapper as a second notice.
+    local innermost = {}
+    for _, panel in ipairs(panels) do
+        local containsPanel = false
+        for _, other in ipairs(panels) do
+            local ancestor = other.Parent
+            while other ~= panel and ancestor and ancestor ~= root do
+                if ancestor == panel then containsPanel = true; break end
+                ancestor = ancestor.Parent
+            end
+            if containsPanel then break end
+        end
+        if not containsPanel then innermost[#innermost + 1] = panel end
+    end
+    if #innermost == 0 then return nil end
+    if #innermost > 1 then return nil, "Lebih dari satu popup reward offline terlihat" end
+    local panel, found = innermost[1], nil
+    for _, button in ipairs(panel:GetDescendants()) do
         if (button:IsA("TextButton") or button:IsA("ImageButton")) and visible(button, root) then
             local text = collectCaption(button, root)
             if text then
-                local panel, depth = button.Parent, 0
-                while panel and panel ~= root and not panel:IsA("ScreenGui") and depth < 16 do
-                    if offlinePanel(panel, root) then
-                        if found then return nil, "Lebih dari satu tombol reward offline terlihat" end
-                        found = { panel = panel, button = button, caption = text }
-                        break
-                    end
-                    panel, depth = panel.Parent, depth + 1
-                end
+                if found then return nil, "Lebih dari satu tombol reward offline terlihat" end
+                found = { panel = panel, button = button, caption = text }
             end
         end
     end
-    return found
+    return found or { panel = panel, caption = "", reason = "Caption tombol Collect/Kumpulkan belum terbaca" }
 end
 function Offline.new(probe, config, player, cache)
     local api, state, message = {}, "IDLE", "Menunggu popup reward di luar map"
     local allowed = #(config.Members or {}) == 0 or caption(player.Name) == caption(config.OwnerParty)
     for _, name in ipairs(config.Members or {}) do if caption(player.Name) == caption(name) then allowed = true end end
+    local channel = cache.offlineClaim or { nextAt = 0 }
+    cache.offlineClaim = channel
     local function status(code, detail)
         if state ~= code or message ~= detail then
             state, message = code, detail
@@ -826,33 +857,89 @@ function Offline.new(probe, config, player, cache)
         end
     end
     function api.Status() return { state = state, message = message } end
-    function api.Tick()
+    local function closeConfirmed(choice)
+        local latest = Offline.Find(player)
+        if not latest or latest.panel ~= choice.panel then return end
+        local ok, err = pcall(function()
+            if latest.panel:IsA("ScreenGui") then latest.panel.Enabled = false else latest.panel.Visible = false end
+        end)
+        probe.Record("offline_collect_popup_closed", { ok = ok, result = ok and "Server accepted Claim/offline" or tostring(err) })
+        probe.Save()
+    end
+    local function requestClaim(choice, current, now)
+        channel.busy, channel.nextAt = true, now + 30
+        if current then current.nextClaimAt = now + 10 end
+        status("CLAIMING", "Meminta Claim/offline; menunggu respons server")
+        task.spawn(function()
+            local ok, result = pcall(probe.ClaimOffline)
+            channel.busy = false
+            local known = ok and type(result) == "table" and type(result.ok) == "boolean"
+            local accepted = known and result.ok
+            local code = accepted and "CONFIRMED" or (known and "SERVER_REJECTED" or "WAIT_CONFIRMATION")
+            local detail = accepted and "Server mengonfirmasi reward di luar map dikumpulkan"
+                or (known and tostring(result.msg or result.message or "Belum ada reward offline yang bisa diambil")
+                    or "Hasil Claim/offline belum pasti; tidak dikirim ulang otomatis")
+            if not known then channel.uncertain = true end
+            if current then current.state, current.message, current.claimed = code, detail, accepted end
+            if probe.Stats().active then
+                probe.Record("offline_collect_claim", { ok = ok, confirmed = accepted, response = result })
+                status(code, detail)
+                -- Only dismiss the positively identified popup after the server explicitly accepted the claim.
+                if accepted and choice and current and current.active and cache.offlineCollect == current then closeConfirmed(choice) end
+            end
+        end)
+    end
+    function api.Tick(now)
         if not probe.Stats().active or not allowed then return end
+        if not config.AutoCollectOfflineRewards then status("OFF", "Auto-collect reward di luar map dimatikan pada config"); return end
+        now = now or os.clock()
         local ok, choice, why = pcall(Offline.Find, player)
         if not ok then status("UI_ERROR", tostring(choice)); return end
+        local canClaim = type(probe.CanClaimOffline) == "function" and probe.CanClaimOffline()
         local current = cache.offlineCollect
         if not choice then
             if current and current.active then
                 current.active = false
-                if not why and current.state == "DISPATCHED" then status("CLOSED", "Popup reward di luar map sudah tertutup") end
+                if not why and (current.state == "DISPATCHED" or current.claimed) then
+                    status("CLOSED", "Popup reward di luar map sudah tertutup")
+                end
             end
             if why then status("WAIT_UI", why) end
+            -- Native translation/layout can hide the caption from the observer. Ask only for offline rewards,
+            -- at most once per 30 seconds; the server checks eligibility. No daily/all/group claims.
+            if canClaim and not channel.busy and not (current and current.busy) and not channel.uncertain and now >= (channel.nextAt or 0) then
+                requestClaim(nil, nil, now)
+            end
             return
         end
-        if not config.AutoCollectOfflineRewards then status("OFF", "Auto-collect reward di luar map dimatikan pada config"); return end
         if current and current.busy then status("WAIT_CALLBACK", "Menunggu callback Kumpulkan selesai"); return end
+        if channel.busy then status("CLAIMING", "Menunggu respons Claim/offline"); return end
         if current and current.active and current.panel == choice.panel and current.button == choice.button then
+            if current.claimed then closeConfirmed(choice); status(current.state, current.message); return end
+            if channel.busy then status("CLAIMING", "Menunggu respons Claim/offline"); return end
+            if canClaim and not channel.uncertain and now >= (current.nextClaimAt or 0) then
+                requestClaim(choice, current, now); return
+            end
             status(current.state, current.message); return
         end
-        if choice.button.Active == false then status("WAIT_BUTTON", "Tombol Kumpulkan belum aktif"); return end
+        if not choice.button or choice.button.Active == false then
+            status("WAIT_BUTTON", choice.reason or "Tombol Kumpulkan belum aktif")
+            if canClaim and not channel.busy and not channel.uncertain and now >= (channel.nextAt or 0) then
+                current = { active = true, panel = choice.panel, button = choice.button, state = "CLAIMING", message = "Menunggu Claim/offline" }
+                cache.offlineCollect = current
+                requestClaim(choice, current, now)
+            end
+            return
+        end
         current = { active = true, busy = true, panel = choice.panel, button = choice.button,
-            state = "COLLECTING", message = "Menjalankan Kumpulkan pada popup reward di luar map" }
+            state = "COLLECTING", message = "Menjalankan Kumpulkan pada popup reward di luar map", nextClaimAt = now + 2 }
         cache.offlineCollect = current -- also protects against a rerun while the callback is yielding
+        channel.nextAt = math.max(channel.nextAt or 0, now + 30)
         status(current.state, current.message)
         task.spawn(function()
             local fired, result = pcall(function()
                 local latest = Offline.Find(player)
-                if not latest or latest.panel ~= choice.panel or latest.button ~= choice.button or latest.button.Active == false then
+                if not latest or latest.panel ~= choice.panel or latest.button ~= choice.button or not latest.button or latest.button.Active == false then
                     return { dispatched = false, reason = "Popup berubah sebelum tombol dijalankan" }
                 end
                 return probe.ActivateNativeButton(choice.button)
@@ -1164,7 +1251,7 @@ function Runtime.Boot(config)
         header.Size, header.Active, header.Parent = UDim2.new(1, 0, 0, 28), true, frame
         header.BackgroundColor3 = Color3.fromRGB(43, 47, 65)
         local title = Instance.new("TextLabel")
-        title.Text, title.TextSize, title.BackgroundTransparency = "ANIME PIXEL | v1.9", 14, 1
+        title.Text, title.TextSize, title.BackgroundTransparency = "ANIME PIXEL | v1.9.1", 14, 1
         title.TextColor3, title.TextXAlignment = Color3.fromRGB(240, 240, 245), Enum.TextXAlignment.Left
         title.Position, title.Size, title.Parent = UDim2.new(0, 12, 0, 0), UDim2.new(1, -54, 1, 0), header
         local minimize = Instance.new("TextButton")
@@ -1234,7 +1321,7 @@ function Runtime.Boot(config)
     if not ok then warn("Panel Raid: " .. tostring(why)) end
     function boot.Set(state, message)
         boot.State, boot.Message = state, tostring(message)
-        local text = "RAID PARTY v1.9 | " .. tostring(boot.Role or "startup") .. "\n" .. state .. "\n" .. boot.Message
+        local text = "RAID PARTY v1.9.1 | " .. tostring(boot.Role or "startup") .. "\n" .. state .. "\n" .. boot.Message
         if text ~= boot.LastText then
             boot.LastText = text
             print(text)
@@ -1564,7 +1651,7 @@ local profileApi, secretApi
 local secretFromEvent = false
 local lastSignature, lastReadSignature, lastFlush = nil, nil, os.clock()
 local fileReady, fileError, flushing = false, "", false
-local api = { Version = "1.9" }
+local api = { Version = "1.9.1" }
 local snapshot = { ready = false, message = "Menunggu pembaca state Raid" }
 local coordinator = PartyCore.new(Config, player.Name, player.UserId)
 api.Config, api.Coordinator = Config, coordinator
@@ -1674,6 +1761,23 @@ function api.TryAgain()
     api.Save()
     local result = pack(pcall(function() return revive:InvokeServer("again") end))
     add("try_again_return", { ok = result[1], values = packed(result, 2) })
+    api.Save()
+    if not result[1] then error(result[2], 0) end
+    return unpackValues(result, 2, result.n)
+end
+function api.CanClaimOffline()
+    local claim = remotes:FindFirstChild("Claim")
+    return claim ~= nil and claim:IsA("RemoteFunction")
+end
+function api.ClaimOffline()
+    assert(active, "Raid party sudah dihentikan")
+    local claim = remotes:FindFirstChild("Claim")
+    assert(claim and claim:IsA("RemoteFunction"), "Remote Claim belum tersedia")
+    -- Verified in both the captured source and runtime id=1305886: Claim:InvokeServer("offline").
+    add("offline_claim_call", { remote = "Claim", action = "offline" })
+    api.Save()
+    local result = pack(pcall(function() return claim:InvokeServer("offline") end))
+    add("offline_claim_return", { ok = result[1], values = packed(result, 2) })
     api.Save()
     if not result[1] then error(result[2], 0) end
     return unpackValues(result, 2, result.n)
