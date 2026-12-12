@@ -1,12 +1,14 @@
--- VERSI 1.7 BOS RAHASIA DAN LANJUT RAID | SATU FILE UNTUK EXECUTOR.
--- Ganti seluruh kode tab Madium dengan isi file ini. Panel harus bertuliskan RAID PARTY v1.7.
+-- VERSI 1.9 AUTO-COLLECT REWARD DI LUAR MAP | SATU FILE UNTUK EXECUTOR.
+-- Ganti seluruh kode tab Madium dengan isi file ini. Panel harus bertuliskan RAID PARTY v1.9.
 -- Owner otomatis membuat room Raid; ketiga alt otomatis join room milik owner.
 -- Target default Twin Devils (rb_twin), Abyss (3), sesuai capture native room #3471.
 -- Owner start saat 4/4, menjaga Auto Raid ON setelah start, dan memakai native Try Again saat kalah.
 -- Owner dan semua member otomatis vote kartu pet paling kiri berdasarkan posisi UI, sekali per ronde.
 -- Cache party lama dicek ke server ketika native Party kosong dan InRaid=false.
 -- Pilih Selalu Lawan Dia ketika popup bos rahasia muncul; lanjut Raid setelah keempat akun siap.
--- Keempat client Madium menggunakan Workspace yang sama untuk heartbeat status lokal.
+-- Otomatis Kumpulkan / Collect saat popup reward di luar map muncul pada owner atau member.
+-- Koordinasi memakai roster server Roblox; perangkat dan Workspace boleh berbeda.
+-- Anggota keluar / sesi macet dipulihkan lewat Give Up gratis dan back, lalu kumpul 4/4 kembali.
 -- UI default minimize: klik AP untuk membuka; geser AP atau header panel untuk memindahkan.
 -- Isi OwnerParty sama pada akun owner dan alt. Tidak perlu menjalankan file Lua lain.
 
@@ -24,7 +26,13 @@ local Config = {
     RetryOnDefeat = true, -- Try Again native pada offer kalah Raid, dikendalikan owner
     AutoVoteLeftmost = true, -- owner dan semua member vote kartu pet paling kiri yang terlihat
     AutoSecretAlwaysFight = true, -- pilih opsi positif Selalu Lawan Dia pada popup bos rahasia
-    PauseRaidForSecretBoss = true, -- semua akun lanjut Raid setelah keempat akun selesai bos rahasia
+    AutoCollectOfflineRewards = true, -- Kumpulkan / Collect pada popup reward saat akun berada di luar map
+    PauseRaidForSecretBoss = true, -- akun keluar dari party saat bos rahasia, lalu join kembali sesudah selesai
+    AutoRegroupParty = true, -- pulihkan sesi jika anggota hilang; tidak memakai file status antar device
+    MissingMemberGraceSeconds = 3,
+    RegroupRetrySeconds = 3,
+    DirectoryPollSeconds = 2,
+    JoinRetrySeconds = 2,
     SecretResumeStableSeconds = 1,
     VoteStableSeconds = 0.25, -- tunggu posisi kartu stabil setelah panel selesai tersusun
     AutoRaidRetrySeconds = 2,
@@ -90,7 +98,12 @@ function Core.new(config, selfName, selfId)
     assert(config.RetryOnDefeat == nil or type(config.RetryOnDefeat) == "boolean", "RetryOnDefeat harus boolean")
     assert(config.AutoVoteLeftmost == nil or type(config.AutoVoteLeftmost) == "boolean", "AutoVoteLeftmost harus boolean")
     assert(config.AutoSecretAlwaysFight == nil or type(config.AutoSecretAlwaysFight) == "boolean", "AutoSecretAlwaysFight harus boolean")
+    assert(config.AutoCollectOfflineRewards == nil or type(config.AutoCollectOfflineRewards) == "boolean", "AutoCollectOfflineRewards harus boolean")
     assert(config.PauseRaidForSecretBoss == nil or type(config.PauseRaidForSecretBoss) == "boolean", "PauseRaidForSecretBoss harus boolean")
+    assert(config.AutoRegroupParty == nil or type(config.AutoRegroupParty) == "boolean", "AutoRegroupParty harus boolean")
+    if config.MissingMemberGraceSeconds ~= nil then duration(config.MissingMemberGraceSeconds, 3) end
+    if config.RegroupRetrySeconds ~= nil then assert(duration(config.RegroupRetrySeconds, 3) >= 1, "RegroupRetrySeconds minimal 1") end
+    if config.DirectoryPollSeconds ~= nil then assert(duration(config.DirectoryPollSeconds, 2) >= 1, "DirectoryPollSeconds minimal 1") end
     if config.SecretResumeStableSeconds ~= nil then duration(config.SecretResumeStableSeconds, 1) end
     if config.VoteStableSeconds ~= nil then duration(config.VoteStableSeconds, 0.25) end
     if config.EmptyPartyGraceSeconds ~= nil then
@@ -119,6 +132,7 @@ function Core.new(config, selfName, selfId)
         cfg = { boss = config.RaidBoss, diff = config.RaidDifficulty, autoStart = config.AutoStart == true,
             stable = duration(config.StableSeconds, 2), cooldown = duration(config.ActionCooldown, 2),
             failure = duration(config.FailureCooldown, 10), timeout = duration(config.RequestTimeout, 15) },
+        joinFailure = duration(config.JoinRetrySeconds, 2),
         active = true, nextAt = 0, serial = 0, pending = nil, hint = nil, readySince = nil,
         fingerprint = nil, state = "INITIALIZING", message = "Menyiapkan koordinasi party" }
     local api = {}
@@ -142,6 +156,18 @@ function Core.new(config, selfName, selfId)
         self.active, self.pending = false, nil
         return status("STOPPED", "Koordinasi dihentikan")
     end
+    function api.ConfirmNative(party, now)
+        local observed = partyInfo(party, false)
+        if not observed or not observed.ids[self.selfId] or not self.pending then return false end
+        local command = self.pending.command
+        local confirmed = command.kind == "join" and observed.id == command.partyId
+            or command.kind == "create" and observed.leader == self.selfId
+            or command.kind == "start" and observed.id == command.partyId
+                and (observed.state == "vote" or observed.state == "fight")
+        if not confirmed then return false end
+        self.pending, self.hint, self.nextAt = nil, party, now + self.cfg.cooldown
+        return true
+    end
     function api.Complete(id, response, now, transportError)
         if not self.active or not self.pending or self.pending.command.id ~= id then return false end
         if transportError or type(response) ~= "table" or type(response.ok) ~= "boolean" then
@@ -154,8 +180,9 @@ function Core.new(config, selfName, selfId)
             if type(response.party) == "table" then self.hint = response.party end
             status("WAIT_SYNC", "Request diterima; menunggu sinkronisasi party")
         else
+            local kind = self.pending.command.kind
             self.pending = nil
-            self.nextAt = now + self.cfg.failure
+            self.nextAt = now + (kind == "join" and self.joinFailure or self.cfg.failure)
             status("SERVER_REJECTED", tostring(response.msg or "Request ditolak server"))
         end
         return true
@@ -165,7 +192,10 @@ function Core.new(config, selfName, selfId)
             "Snapshot dan waktu monotonic wajib valid")
         if not self.active then return status("STOPPED", "Koordinasi dihentikan") end
         if not self.participant then return status("NOT_CONFIGURED", "Akun ini tidak termasuk daftar empat akun") end
-        if snapshot.partyGone == true then self.hint, self.readySince, self.fingerprint = nil, nil, nil end
+        if snapshot.partyGone == true then
+            self.hint, self.readySince, self.fingerprint = nil, nil, nil
+            self.nextAt = math.min(self.nextAt, now)
+        end
         if snapshot.partyAbsentConfirmed == true and self.pending and self.pending.acknowledged
             and not self.pending.uncertain then
             self.pending, self.hint, self.readySince, self.fingerprint = nil, nil, nil, nil
@@ -320,6 +350,7 @@ function Care.new(probe, config, player, cache)
     function api.BlockingRetry() return config.RetryOnDefeat and cache.retryOffer ~= nil end
     function api.Tick(sample, now)
         now = now or os.clock()
+        if cache.regroup then autoState, retryState = "PAUSED_FOR_REGROUP", "REGROUPING"; return end
         if not sample or not sample.ready or not sample.at or now - sample.at > 4 then return end
         if cache.retryOffer and type(sample.party) == "table" and sample.party.id ~= cache.retryOffer.partyId then
             cache.retryOffer = nil; retryState = "PARTY_CHANGED"
@@ -708,54 +739,339 @@ end
 return Secret
 end)()
 
+local PartyOfflineRewards = (function()
+-- Collect only the native offline-reward notice; reward handling stays in the game's button callback.
+local Offline = {}
+local function caption(value)
+    return tostring(value or ""):gsub("<[^>]*>", ""):gsub("%s+", " "):lower():match("^%s*(.-)%s*$")
+end
+local function words(value)
+    -- Explicit ASCII letters keep UTF-8 gift icons independent of the executor's locale.
+    return caption(value):gsub("^[^a-z]+", ""):gsub("[^a-z]+$", "")
+end
+local function visible(node, root)
+    local depth = 0
+    while node and node ~= root and depth < 32 do
+        if node:IsA("ScreenGui") and not node.Enabled then return false end
+        if node:IsA("GuiObject") and not node.Visible then return false end
+        node, depth = node.Parent, depth + 1
+    end
+    return node == root
+end
+local function welcomeTitle(node, root)
+    if not node:IsA("TextLabel") or not visible(node, root) then return false end
+    local text = words(node.Text)
+    return text == "selamat datang kembali" or text == "welcome back"
+end
+local function offlinePanel(node, root)
+    if not node:IsA("GuiObject") or node:IsA("TextButton") or node:IsA("ImageButton") then return false end
+    -- Offline is the notice name in the captured native HUD. Text fallback stays local to a popup header.
+    if caption(node.Name) == "offline" then return true end
+    for _, child in ipairs(node:GetChildren()) do
+        if welcomeTitle(child, root) then return true end
+        local name = caption(child.Name)
+        if name == "header" or name == "titlebar" or name == "heading" then
+            for _, label in ipairs(child:GetChildren()) do
+                if welcomeTitle(label, root) then return true end
+            end
+        end
+    end
+    return false
+end
+local function collectCaption(button, root)
+    local function match(value)
+        local text = words(value)
+        if text == "collect" or text == "kumpulkan" then return text end
+    end
+    local text = button:IsA("TextButton") and match(button.Text)
+    if text then return text end
+    for _, child in ipairs(button:GetDescendants()) do
+        if child:IsA("TextLabel") and visible(child, root) then
+            text = match(child.Text)
+            if text then return text end
+        end
+    end
+end
+function Offline.Find(player)
+    local root = player:FindFirstChildOfClass("PlayerGui")
+    if not root then return nil end
+    local found
+    for _, button in ipairs(root:GetDescendants()) do
+        if (button:IsA("TextButton") or button:IsA("ImageButton")) and visible(button, root) then
+            local text = collectCaption(button, root)
+            if text then
+                local panel, depth = button.Parent, 0
+                while panel and panel ~= root and not panel:IsA("ScreenGui") and depth < 16 do
+                    if offlinePanel(panel, root) then
+                        if found then return nil, "Lebih dari satu tombol reward offline terlihat" end
+                        found = { panel = panel, button = button, caption = text }
+                        break
+                    end
+                    panel, depth = panel.Parent, depth + 1
+                end
+            end
+        end
+    end
+    return found
+end
+function Offline.new(probe, config, player, cache)
+    local api, state, message = {}, "IDLE", "Menunggu popup reward di luar map"
+    local allowed = #(config.Members or {}) == 0 or caption(player.Name) == caption(config.OwnerParty)
+    for _, name in ipairs(config.Members or {}) do if caption(player.Name) == caption(name) then allowed = true end end
+    local function status(code, detail)
+        if state ~= code or message ~= detail then
+            state, message = code, detail
+            probe.Record("offline_collect_status", { state = state, message = message, account = player.Name })
+            probe.Save()
+        end
+    end
+    function api.Status() return { state = state, message = message } end
+    function api.Tick()
+        if not probe.Stats().active or not allowed then return end
+        local ok, choice, why = pcall(Offline.Find, player)
+        if not ok then status("UI_ERROR", tostring(choice)); return end
+        local current = cache.offlineCollect
+        if not choice then
+            if current and current.active then
+                current.active = false
+                if not why and current.state == "DISPATCHED" then status("CLOSED", "Popup reward di luar map sudah tertutup") end
+            end
+            if why then status("WAIT_UI", why) end
+            return
+        end
+        if not config.AutoCollectOfflineRewards then status("OFF", "Auto-collect reward di luar map dimatikan pada config"); return end
+        if current and current.busy then status("WAIT_CALLBACK", "Menunggu callback Kumpulkan selesai"); return end
+        if current and current.active and current.panel == choice.panel and current.button == choice.button then
+            status(current.state, current.message); return
+        end
+        if choice.button.Active == false then status("WAIT_BUTTON", "Tombol Kumpulkan belum aktif"); return end
+        current = { active = true, busy = true, panel = choice.panel, button = choice.button,
+            state = "COLLECTING", message = "Menjalankan Kumpulkan pada popup reward di luar map" }
+        cache.offlineCollect = current -- also protects against a rerun while the callback is yielding
+        status(current.state, current.message)
+        task.spawn(function()
+            local fired, result = pcall(function()
+                local latest = Offline.Find(player)
+                if not latest or latest.panel ~= choice.panel or latest.button ~= choice.button or latest.button.Active == false then
+                    return { dispatched = false, reason = "Popup berubah sebelum tombol dijalankan" }
+                end
+                return probe.ActivateNativeButton(choice.button)
+            end)
+            current.busy = false
+            local dispatched = fired and type(result) == "table" and result.dispatched == true
+            current.state = not fired and "ACTION_ERROR" or (dispatched and "DISPATCHED" or "CANCELLED")
+            current.message = not fired and tostring(result) or (dispatched
+                and "Callback Kumpulkan dijalankan; menunggu popup tertutup" or "Popup reward sudah berubah")
+            if not dispatched and fired then current.active = false end
+            if probe.Stats().active then
+                probe.Record("offline_collect_action", { ok = fired, dispatched = dispatched, caption = choice.caption, result = result })
+                status(current.state, current.message)
+            end
+        end)
+    end
+    return api
+end
+return Offline
+end)()
+
 local PartySync = (function()
--- Local heartbeat shared by the four Madium clients in the same executor workspace.
+-- Cross-device readiness uses native server membership. Clients leave the party while busy with Secret Boss.
 local Sync = {}
 function Sync.new(probe, config, player)
-    local api, lastWrite, lastBusy, lastError, readySince = {}, -math.huge, nil, "", nil
-    local prefix = "animep_team_" .. tostring(game.PlaceId) .. "_" .. tostring(game.JobId):gsub("[^%w_-]", "_") .. "_"
-    local function filename(id) return prefix .. tostring(id) .. ".json" end
+    local api, localBusy, readySince, fingerprint = {}, false, nil, nil
     function api.Publish(busy, now)
-        if not config.PauseRaidForSecretBoss or not probe.Stats().active then return end
-        if busy == lastBusy and now - lastWrite < 1 then return end
-        lastWrite, lastBusy = now, busy
-        local ok, why = pcall(probe.WriteTeamStatus, filename(player.UserId), { version = "1.7", jobId = game.JobId,
-            placeId = game.PlaceId, userId = player.UserId, account = player.Name, secretBusy = busy == true, at = os.time() })
-        if not ok and tostring(why) ~= lastError then
-            lastError = tostring(why); probe.Record("team_sync_error", { message = lastError }); probe.Save()
-        end
+        localBusy = busy == true
+        if localBusy then readySince = nil end
     end
     function api.Ready(members, now)
         if not config.PauseRaidForSecretBoss then return true end
-        local count, seen = 0, {}
+        if localBusy then readySince = nil; return false, "Akun ini masih menangani bos rahasia" end
+        local count, seen, ids, present = 0, {}, {}, {}
+        for _, account in ipairs(game:GetService("Players"):GetPlayers()) do present[account.UserId] = true end
         for _, member in pairs(type(members) == "table" and members or {}) do
             if type(member) ~= "table" or type(member.id) ~= "number" or member.id <= 0
                 or member.id ~= member.id or member.id == math.huge or member.id % 1 ~= 0 or seen[member.id] then
-                readySince = nil; return false, "Roster sinkronisasi belum valid"
+                readySince = nil; return false, "Roster server belum valid"
             end
             seen[member.id] = true
             count = count + 1
-            local ok, status = pcall(probe.ReadTeamStatus, filename(member.id))
-            if not ok or type(status) ~= "table" or status.version ~= "1.7" or status.jobId ~= game.JobId
-                or status.placeId ~= game.PlaceId or status.userId ~= member.id or type(status.at) ~= "number"
-                or status.at ~= status.at or math.abs(status.at) == math.huge
-                or os.time() - status.at > 5 or status.at - os.time() > 1 then
+            ids[#ids + 1] = member.id
+            if not present[member.id] then
                 readySince = nil
-                return false, "Menunggu status terbaru " .. tostring(member.name or member.id) .. "; jalankan v1.7 pada keempat akun"
-            end
-            if status.secretBusy ~= false then
-                readySince = nil
-                return false, tostring(member.name or member.id) .. " masih menangani bos rahasia"
+                return false, "Menunggu " .. tostring(member.name or member.id) .. " kembali ke server"
             end
         end
         if count ~= 4 then readySince = nil; return false, "Menunggu empat anggota party" end
+        table.sort(ids)
+        local current = table.concat(ids, ",")
+        if fingerprint ~= current then fingerprint, readySince = current, now end
         readySince = readySince or now
-        if now - readySince < (config.SecretResumeStableSeconds or 1) then return false, "Memastikan keempat akun sudah selesai bos rahasia" end
+        if now - readySince < (config.SecretResumeStableSeconds or 1) then return false, "Memastikan roster server 4/4 sudah stabil" end
         return true
     end
     return api
 end
 return Sync
+end)()
+
+local PartyRegroup = (function()
+-- Cross-device regroup: each client leaves an unjoinable/incomplete session, then follows server membership again.
+local Regroup = {}
+function Regroup.new(probe, config, player, cache, core)
+    local api, missingSince, offer = {}, nil, nil
+    local state, message = "IDLE", "Party normal"
+    local function nameKey(value) return string.lower(value:match("^%s*(.-)%s*$")) end
+    local allowed = #(config.Members or {}) == 0 or nameKey(player.Name) == nameKey(config.OwnerParty)
+    for _, name in ipairs(config.Members or {}) do if nameKey(name) == nameKey(player.Name) then allowed = true end end
+    local function status(code, detail)
+        if code ~= state or detail ~= message then
+            state, message = code, detail
+            probe.Record("regroup_status", { state = state, message = message, role = probe.Role })
+            probe.Save()
+        end
+    end
+    local function owner(party)
+        for _, account in ipairs(game:GetService("Players"):GetPlayers()) do
+            if string.lower(account.Name) == string.lower(config.OwnerParty:match("^%s*(.-)%s*$")) then
+                return { id = account.UserId, name = account.Name }
+            end
+        end
+    end
+    local function inspect(party)
+        if type(party) ~= "table" or type(party.members) ~= "table" or party.boss ~= config.RaidBoss
+            or party.diff ~= config.RaidDifficulty then return end
+        local expectedOwner = owner(party)
+        local present, ids, count, live = {}, {}, 0, 0
+        for _, account in ipairs(game:GetService("Players"):GetPlayers()) do present[account.UserId] = true end
+        for _, member in pairs(party.members) do
+            if type(member) ~= "table" or type(member.id) ~= "number" or ids[member.id] then return end
+            ids[member.id], count = true, count + 1
+            if present[member.id] then live = live + 1 end
+        end
+        if not ids[player.UserId] or count < 1 or count > 4 then return end
+        return math.min(count, live), expectedOwner, not expectedOwner or party.leader ~= expectedOwner.id
+    end
+    local function begin(party, expectedOwner, reason, now)
+        if cache.regroup then return end
+        -- An actual membership can confirm a prior join even after the old owner disconnects.
+        core.ConfirmNative(party, now)
+        if cache.pending and ((cache.pending.kind == "start" and cache.pending.partyId == party.id
+            and (party.state == "fight" or party.state == "vote"))
+            or (cache.pending.kind == "join" and cache.pending.partyId == party.id)
+            or (cache.pending.kind == "create" and party.leader == player.UserId)) then cache.pending = nil end
+        if cache.pending or core.Status().pending then return end
+        cache.regroup = { partyId = party.id, reason = reason, at = now, phase = "back", nextAt = now,
+            nextAutoOff = now, leader = party.leader }
+        status("REGROUP_BEGIN", reason == "secret" and "Keluar dari sesi Raid sebelum menangani bos rahasia"
+            or reason == "owner_missing" and "Owner tidak memimpin room ini; keluar dan menunggu party owner yang benar"
+            or "Anggota Raid berkurang; mengembalikan party ke lobby yang bisa di-join")
+    end
+    local function finish(sample)
+        local reg = cache.regroup
+        if not reg then return end
+        cache.regroup, cache.retryOffer, cache.startedPartyId, cache.petVoteAttempt = nil, nil, nil, nil
+        cache.party = sample.party
+        cache.partyAckAt = sample.party and os.clock() or nil
+        cache.pending, cache.roomResetPending = nil, true
+        missingSince, offer = nil, nil
+        status("REGROUP_READY", sample.party and "Lobby sudah bisa dipakai kembali; menunggu semua akun join"
+            or "Sesi lama sudah ditinggalkan; kembali ke create/join party owner")
+    end
+    local function request(reg, kind, now)
+        local token = { kind = kind, at = now }
+        reg.pending = token
+        status(kind == "giveup" and "REGROUP_GIVE_UP" or "REGROUP_LEAVE",
+            kind == "giveup" and "Menutup layar kalah agar dapat berkumpul kembali" or "Mengirim back dari sesi lama #" .. reg.partyId)
+        task.spawn(function()
+            local ok, response
+            if kind == "giveup" then ok, response = pcall(probe.GiveUpRaid)
+            else ok, response = pcall(probe.Request, "back", nil, nil) end
+            if cache.regroup ~= reg then return end
+            if ok and type(response) == "table" and type(response.ok) == "boolean" then
+                if response.ok then
+                    token.acknowledged = true
+                    if kind == "giveup" then reg.pending, reg.phase, offer = nil, "back", nil end
+                else
+                    reg.pending, reg.phase = nil, "back"
+                    reg.nextAt = os.clock() + (config.RegroupRetrySeconds or 3)
+                    reg.lastError = tostring(response.msg or "Regroup ditolak server")
+                end
+            else token.uncertain = true end
+            if probe.Stats().active then
+                probe.Record("regroup_return", { kind = kind, transportOk = ok, response = response,
+                    uncertain = token.uncertain == true, partyId = reg.partyId })
+                probe.Save()
+            end
+        end)
+    end
+    function api.Status() return { state = state, message = message } end
+    function api.TakeReset()
+        local value = cache.roomResetPending == true
+        cache.roomResetPending = nil
+        return value
+    end
+    function api.Tick(sample, secretBusy, now)
+        if not allowed or not sample or not sample.ready or not sample.at or now - sample.at > 4 then return false end
+        local party = sample.party
+        local count, expectedOwner, orphaned = inspect(party)
+        if not cache.regroup and count then
+            if secretBusy and config.PauseRaidForSecretBoss then begin(party, expectedOwner, "secret", now)
+            elseif config.AutoRegroupParty and (orphaned or ((party.state == "fight" or party.state == "vote" or offer)
+                and count < 4)) then
+                missingSince = missingSince or now
+                if offer or now - missingSince >= (config.MissingMemberGraceSeconds or 3) then
+                    begin(party, expectedOwner, orphaned and "owner_missing" or "missing_member", now)
+                end
+            else missingSince = nil end
+        end
+        local reg = cache.regroup
+        if not reg then return false end
+        local pending = reg.pending
+        if pending and (pending.uncertain or not pending.acknowledged) then
+            status("WAIT_REGROUP_CONFIRMATION", "Menunggu hasil " .. pending.kind .. "; tidak mengirim aksi ganda")
+            return true
+        end
+        if party == nil and sample.inRaid == false then finish(sample); return false end
+        if reg.reason == "missing_member" and probe.Role == "owner" and party and party.state == "lobby" and party.leader == player.UserId
+            and party.boss == config.RaidBoss and party.diff == config.RaidDifficulty then
+            finish(sample); return false
+        end
+        if party and party.leader == player.UserId and now >= (reg.nextAutoOff or 0) then
+            reg.nextAutoOff = now + 2
+            if not party or party.auto ~= false or sample.profileRaidAuto == true then
+                local ok, why = pcall(probe.SetRaidAuto, false)
+                if not ok then probe.Record("regroup_auto_pause_error", { message = tostring(why) }) end
+            end
+        end
+        if pending then
+            status("WAIT_REGROUP_NATIVE", "Back diterima; menunggu state keluar/lobby dari server")
+            return true
+        end
+        if now < reg.nextAt then
+            status("REGROUP_RETRY_WAIT", reg.lastError or "Menunggu jeda pemulihan party")
+            return true
+        end
+        if offer and now < offer.expires then request(reg, "giveup", now)
+        else request(reg, "back", now) end
+        return true
+    end
+    function api.OnBattle(name, payload)
+        if name ~= "rvoffer" or type(payload) ~= "table" then return end
+        if payload.op == "done" or payload.op == "close" then offer = nil; return end
+        if payload.op ~= "offer" or not payload.raid then return end
+        local sample, now = probe.Snapshot(), os.clock()
+        local count, expectedOwner, orphaned = inspect(sample.party)
+        if not count then return end
+        local seconds = tonumber(payload.t) or 8
+        if seconds <= 0 or seconds ~= seconds or seconds == math.huge then return end
+        offer = { expires = now + math.min(seconds, 60) }
+        if config.AutoRegroupParty and (count < 4 or orphaned) then
+            begin(sample.party, expectedOwner, orphaned and "owner_missing" or "missing_member", now)
+        end
+    end
+    return api
+end
+return Regroup
 end)()
 
 local PartyRuntime = (function()
@@ -848,7 +1164,7 @@ function Runtime.Boot(config)
         header.Size, header.Active, header.Parent = UDim2.new(1, 0, 0, 28), true, frame
         header.BackgroundColor3 = Color3.fromRGB(43, 47, 65)
         local title = Instance.new("TextLabel")
-        title.Text, title.TextSize, title.BackgroundTransparency = "ANIME PIXEL | v1.7", 14, 1
+        title.Text, title.TextSize, title.BackgroundTransparency = "ANIME PIXEL | v1.9", 14, 1
         title.TextColor3, title.TextXAlignment = Color3.fromRGB(240, 240, 245), Enum.TextXAlignment.Left
         title.Position, title.Size, title.Parent = UDim2.new(0, 12, 0, 0), UDim2.new(1, -54, 1, 0), header
         local minimize = Instance.new("TextButton")
@@ -918,7 +1234,7 @@ function Runtime.Boot(config)
     if not ok then warn("Panel Raid: " .. tostring(why)) end
     function boot.Set(state, message)
         boot.State, boot.Message = state, tostring(message)
-        local text = "RAID PARTY v1.7 | " .. tostring(boot.Role or "startup") .. "\n" .. state .. "\n" .. boot.Message
+        local text = "RAID PARTY v1.9 | " .. tostring(boot.Role or "startup") .. "\n" .. state .. "\n" .. boot.Message
         if text ~= boot.LastText then
             boot.LastText = text
             print(text)
@@ -942,7 +1258,7 @@ function Runtime.Boot(config)
     return boot
 end
 
-function Runtime.Attach(probe, config, boot, careModule, voteModule, secretModule, syncModule)
+function Runtime.Attach(probe, config, boot, careModule, voteModule, secretModule, syncModule, regroupModule, offlineModule)
     local players, player = game:GetService("Players"), game:GetService("Players").LocalPlayer
     local core, active, busy, listing = probe.Coordinator, true, false, false
     local nextList, lastStatus, lastFailure = 0, "", ""
@@ -959,7 +1275,9 @@ function Runtime.Attach(probe, config, boot, careModule, voteModule, secretModul
     probe.Care = careModule.new(probe, config, player, cache)
     probe.Voter = voteModule.new(probe, config, player, cache)
     probe.Secret = secretModule.new(probe, config, player, cache)
+    probe.OfflineRewards = offlineModule.new(probe, config, player, cache)
     probe.TeamSync = syncModule.new(probe, config, player)
+    probe.Regroup = regroupModule.new(probe, config, player, cache, core)
     boot.Probe, boot.Role = probe, probe.Role
     probe.Panel = boot
     local function display(state, message)
@@ -1018,7 +1336,7 @@ function Runtime.Attach(probe, config, boot, careModule, voteModule, secretModul
     end
     local function refreshDirectory(now)
         if listing or now < nextList then return end
-        nextList, listing = now + 5, true
+        nextList, listing = now + (config.DirectoryPollSeconds or 2), true
         task.spawn(function()
             -- Exact signature observed in both Madium logs: ("list", nil, nil).
             local ok, response = pcall(probe.Request, "list", nil, nil)
@@ -1101,19 +1419,27 @@ function Runtime.Attach(probe, config, boot, careModule, voteModule, secretModul
     function api.Tick(now)
         if not active or not probe.Stats().active then return end
         now = now or os.clock()
+        probe.OfflineRewards.Tick() -- independent of Raid reader, party waits, regroup, and Secret Boss mode
         probe.Secret.Tick(now)
         local secretBusy = probe.Secret.IsBlocking(now) or probe.SecretInFight()
         probe.TeamSync.Publish(secretBusy, now)
-        if config.PauseRaidForSecretBoss and secretBusy then
-            display("SECRET_BOSS", "Menunggu bos rahasia selesai; lalu kembali Raid | " .. probe.Secret.Status().state)
-            return
-        end
         local sample = probe.Snapshot()
         if not sample.ready or not sample.at or now - sample.at > 4 then
             display("WAIT_READER", sample.message or "Menunggu state Raid terbaru; create belum dikirim")
             return
         end
-        local partyGone, partyAbsentConfirmed = absencePending, absencePending
+        if probe.Regroup.Tick(sample, secretBusy, now) then
+            local regroup = probe.Regroup.Status()
+            display(regroup.state, regroup.message)
+            return
+        end
+        if config.PauseRaidForSecretBoss and secretBusy then
+            display("SECRET_BOSS", "Menunggu bos rahasia selesai; lalu kembali Raid | " .. probe.Secret.Status().state)
+            return
+        end
+        local resetRoom = probe.Regroup.TakeReset()
+        if resetRoom then directory, directoryAt, directoryError, nextList = nil, nil, nil, 0 end
+        local partyGone, partyAbsentConfirmed = absencePending or resetRoom, absencePending or resetRoom
         absencePending = false
         if type(sample.party) == "table" then cache.party = sample.party
         elseif cache.party and not cache.pending
@@ -1238,12 +1564,12 @@ local profileApi, secretApi
 local secretFromEvent = false
 local lastSignature, lastReadSignature, lastFlush = nil, nil, os.clock()
 local fileReady, fileError, flushing = false, "", false
-local api = { Version = "1.7" }
+local api = { Version = "1.9" }
 local snapshot = { ready = false, message = "Menunggu pembaca state Raid" }
 local coordinator = PartyCore.new(Config, player.Name, player.UserId)
 api.Config, api.Coordinator = Config, coordinator
 api.Role, api.Stage = coordinator.Status().role, "auto_raid"
-api.Purpose = "Four-account Raid, leftmost pet voting, Auto Raid, Try Again, native Always Fight secret preference, and team resume after secret fights"
+api.Purpose = "Cross-device server-party coordination, continuous regroup, leftmost pet vote, native secret preference, and offline reward collection"
 
 local filename = "raid_party_probe_" .. tostring(player.UserId) .. "_" .. os.date("!%Y%m%d_%H%M%S")
     .. "_" .. tostring(math.floor(os.clock() * 1000000) % 1000000) .. ".jsonl"
@@ -1314,17 +1640,31 @@ function api.Request(...)
     if not result[1] then error(result[2], 0) end
     return unpackValues(result, 2, result.n)
 end
-function api.SetRaidAutoOn()
+function api.SetRaidAuto(value)
     assert(active, "Raid party sudah dihentikan")
+    assert(type(value) == "boolean", "raidAuto harus boolean")
     local setting = remotes:FindFirstChild("Setting")
     assert(setting and setting:IsA("RemoteEvent"), "Remote Setting belum tersedia")
-    add("auto_raid_setting_call", { remote = "Setting", key = "raidAuto", value = true })
+    add("auto_raid_setting_call", { remote = "Setting", key = "raidAuto", value = value })
     api.Save()
-    local ok, message = pcall(function() setting:FireServer("raidAuto", true) end)
-    add("auto_raid_setting_sent", { ok = ok, message = ok and "Menunggu konfirmasi state" or tostring(message) })
+    local ok, message = pcall(function() setting:FireServer("raidAuto", value) end)
+    add("auto_raid_setting_sent", { ok = ok, value = value, message = ok and "Menunggu konfirmasi state" or tostring(message) })
     api.Save()
     if not ok then error(message, 0) end
     return true -- FireServer is delivery only; confirmation comes from the next native state.
+end
+function api.SetRaidAutoOn() return api.SetRaidAuto(true) end
+function api.GiveUpRaid()
+    assert(active, "Raid party sudah dihentikan")
+    local revive = remotes:FindFirstChild("Revive")
+    assert(revive and revive:IsA("RemoteFunction"), "Remote Revive belum tersedia")
+    add("regroup_giveup_call", { remote = "Revive", action = "giveup" })
+    api.Save()
+    local result = pack(pcall(function() return revive:InvokeServer("giveup") end))
+    add("regroup_giveup_return", { ok = result[1], values = packed(result, 2) })
+    api.Save()
+    if not result[1] then error(result[2], 0) end
+    return unpackValues(result, 2, result.n)
 end
 function api.TryAgain()
     assert(active, "Raid party sudah dihentikan")
@@ -1403,7 +1743,7 @@ function api.SecretInFight()
     end
     return secretFromEvent
 end
-function api.ActivateSecretChoice(button)
+function api.ActivateNativeButton(button)
     assert(active, "Raid party sudah dihentikan")
     return withIdentity(function()
         if type(getconnections) == "function" then
@@ -1428,14 +1768,7 @@ function api.ActivateSecretChoice(button)
         error("Executor tidak menyediakan firesignal atau callback tombol yang dapat dijalankan", 0)
     end)
 end
-function api.WriteTeamStatus(filename, value)
-    assert(type(writefile) == "function", "writefile tidak tersedia untuk status antar akun")
-    writefile(filename, jsonEncode(Http, value))
-end
-function api.ReadTeamStatus(filename)
-    assert(type(readfile) == "function", "readfile tidak tersedia untuk status antar akun")
-    return Http:JSONDecode(readfile(filename))
-end
+api.ActivateSecretChoice = api.ActivateNativeButton -- compatibility for the Secret Boss preference selector
 local function loadReader()
     if readApi then return end
     local client = Storage:FindFirstChild("Client")
@@ -1560,8 +1893,9 @@ add("session", { version = api.Version, account = player.Name, userId = player.U
     keepAutoRaidOn = api.Config and api.Config.KeepAutoRaidOn == true or false,
     retryOnDefeat = api.Config and api.Config.RetryOnDefeat == true or false,
     autoSecretAlwaysFight = api.Config and api.Config.AutoSecretAlwaysFight == true or false,
+    autoCollectOfflineRewards = api.Config and api.Config.AutoCollectOfflineRewards == true or false,
     pauseRaidForSecretBoss = api.Config and api.Config.PauseRaidForSecretBoss == true or false,
-    teamStatusFiles = type(readfile) == "function" and type(writefile) == "function",
+    coordinationMode = "server_party", autoRegroupParty = api.Config and api.Config.AutoRegroupParty == true or false,
     nativeButtonActivation = type(firesignal) == "function" or type(getconnections) == "function",
     placeId = game.PlaceId, jobId = game.JobId, hookInstalled = installed,
     writefile = type(writefile) == "function", appendfile = type(appendfile) == "function",
@@ -1580,6 +1914,7 @@ if battle then
                 or (lower == "state" and type(payload) == "table" and (payload.raid or payload.secret)) then
                 pcall(add, "raid_event", { name = name, payload = payload })
             end
+            if api.Regroup then pcall(api.Regroup.OnBattle, lower, payload) end
             if api.Care then pcall(api.Care.OnBattle, lower, payload) end
             if api.Secret then pcall(api.Secret.OnBattle, lower, payload) end
         end)
@@ -1617,7 +1952,7 @@ task.spawn(function()
         task.wait(api.Config and api.Config.PollSeconds or 1)
     end
 end)
-api.Runner = PartyRuntime.Attach(api, Config, boot, PartyCare, PartyPetVote, PartySecret, PartySync)
+api.Runner = PartyRuntime.Attach(api, Config, boot, PartyCare, PartyPetVote, PartySecret, PartySync, PartyRegroup, PartyOfflineRewards)
 if not api.Runner then print("Probe pasif: gunakan UI Raid untuk create/join; data disimpan otomatis.") end
 if not installed then warn("Hook Raid tidak tersedia: request join tidak dapat direkam oleh probe ini.") end
 return api
